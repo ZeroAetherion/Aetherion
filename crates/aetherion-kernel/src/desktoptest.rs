@@ -57,6 +57,12 @@ fn usage() -> Usage {
         fs.gc().expect("selftest: gc");
         fs.drop_caches();
     }
+    // And the heap's: free pages it keeps mapped (small runs and slab pages
+    // are retired only on trim) would leave page tables whose number
+    // depends on where transient buffers (page caches, fills) fell.
+    if let Some(h) = cherub_mm::heap() {
+        h.trim(0);
+    }
     let c = mem::census();
     let h = cherub_mm::heap().map(|h| h.stats()).unwrap_or_default();
     let agent = linux::agent().expect("personality");
