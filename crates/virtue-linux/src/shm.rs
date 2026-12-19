@@ -28,9 +28,24 @@
 //!   child maps the same pages, so parent and child share stores and
 //!   futexes ([`crate::futex::key`]). It dies with its last mapping.
 //!
-//! Objects die when no description refers to them and no address space
-//! maps them; that is checked lazily ([`Linux::shm_sweep`]) after a close,
-//! an `munmap` or a process ending. At most [`MAX_PAGES`] pages are held.
+//! * **Private mappings** (`MAP_PRIVATE`, PUI-50): a non-executable private
+//!   mapping of a memfd or a volume file (whose cache is made for it, as for
+//!   `MAP_SHARED`) shows the object's pages themselves, read-only, until the
+//!   process writes one ([`crate::mm`]'s copy-on-write views), as Linux's
+//!   private mappings share the page cache: a later `write`, `pwrite`,
+//!   `ftruncate` or `MAP_SHARED` store shows in every page not written yet.
+//!   Wine relies on it (`__wine_session`, mapped read-only and private by
+//!   every client, written by `wineserver`). When an object's size changes,
+//!   every view of it is brought in step ([`Linux::cow_refresh`]): pages
+//!   past the new end fault with `SIGBUS`, pages it gained show. An
+//!   executable private mapping is a copy (shared memory is never
+//!   executable): from the volume, or from the cache once the cache changed.
+//!   A file too large for a cache keeps the copy too.
+//!
+//! Objects die when no description refers to them, no address space maps
+//! them and no private view shows them; that is checked lazily
+//! ([`Linux::shm_sweep`]) after a close, an `munmap` or a process ending.
+//! At most [`MAX_PAGES`] pages are held.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -93,11 +108,14 @@ pub struct ShmTable<M> {
     pages: usize,
     /// Something may have become unreferenced.
     sweep: bool,
+    /// Objects whose pages changed (size) since every private view of them
+    /// was last brought in step (PUI-50).
+    cow_dirty: BTreeSet<u64>,
 }
 
 impl<M> Default for ShmTable<M> {
     fn default() -> Self {
-        Self { objs: BTreeMap::new(), by_file: BTreeMap::new(), pages: 0, sweep: false }
+        Self { objs: BTreeMap::new(), by_file: BTreeMap::new(), pages: 0, sweep: false, cow_dirty: BTreeSet::new() }
     }
 }
 
@@ -219,9 +237,15 @@ impl<S: UserSpace> Linux<S> {
             let tail = (page_up(size) - size) as usize;
             mem_write(&o.pages, size, &alloc::vec![0u8; tail]);
         }
+        let changed = o.size != size || gone > 0;
         o.size = size;
         o.dirty = true;
         self.shm.pages -= gone;
+        if changed {
+            // Private views show the pages it gained, and none past its end.
+            self.shm.cow_dirty.insert(id);
+            self.cow_refresh();
+        }
         Ok(())
     }
 
@@ -396,23 +420,19 @@ impl<S: UserSpace> Linux<S> {
         if prot.contains(Prot::EXEC) {
             return Err(EACCES);
         }
-        let end = off.checked_add(page_up(len)).filter(|&e| e <= MAX_OBJECT).ok_or(ENOMEM)?;
         if !shared {
-            // A private copy of the object's bytes.
-            let o = self.shm_obj(id)?;
-            let n = o.size.saturating_sub(off).min(page_up(len)) as usize;
-            let mut data = alloc::vec![0u8; n];
-            mem_read(&o.pages, off, &mut data);
+            // PUI-50: the object's own pages, read-only, until the process
+            // writes one (copy on write). Past its end: SIGBUS, as on Linux.
+            self.shm_obj(id)?;
+            off.checked_add(page_up(len)).ok_or(ENOMEM)?;
             let mm = self.mm(tid)?;
             let start = mm.map_anon(addr, len, prot, crate::mm::VmaKind::File, fixed, false)?;
-            for (i, chunk) in data.chunks(PAGE as usize).enumerate() {
-                if let Err(e) = mm.fill(start + i as u64 * PAGE, chunk) {
-                    let _ = mm.munmap(start, len);
-                    return Err(e);
-                }
-            }
+            mm.add_cow_piece(start, page_up(len), off, id);
+            self.cow_sync_tid(tid, Some(id));
+            self.stats.cow_maps += 1;
             return Ok(Ret::Val(start as i64));
         }
+        let end = off.checked_add(page_up(len)).filter(|&e| e <= MAX_OBJECT).ok_or(ENOMEM)?;
         let o = self.shm_obj(id)?;
         if prot.contains(Prot::WRITE) && o.seals & (seal::WRITE | seal::FUTURE_WRITE) != 0 {
             return Err(EPERM);
@@ -429,6 +449,83 @@ impl<S: UserSpace> Linux<S> {
             o.dirty = true;
         }
         Ok(Ret::Val(start as i64))
+    }
+
+    /// A private copy of object `id`'s bytes from `off` (an executable
+    /// private mapping of a cached file that changed since it was read:
+    /// shared memory is never executable). Pages past the end are zeros.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shm_copy_private(
+        &mut self,
+        tid: Id,
+        id: u64,
+        addr: u64,
+        len: u64,
+        prot: Prot,
+        fixed: bool,
+        noreplace: bool,
+        off: u64,
+    ) -> SysResult {
+        let o = self.shm_obj(id)?;
+        let n = o.size.saturating_sub(off).min(page_up(len)) as usize;
+        let mut data = alloc::vec![0u8; n];
+        mem_read(&o.pages, off, &mut data);
+        let mm = self.mm(tid)?;
+        let start = mm.map_anon(addr, len, prot, crate::mm::VmaKind::File, fixed, noreplace)?;
+        for (i, chunk) in data.chunks(PAGE as usize).enumerate() {
+            if let Err(e) = mm.fill(start + i as u64 * PAGE, chunk) {
+                let _ = mm.munmap(start, len);
+                return Err(e);
+            }
+        }
+        Ok(Ret::Val(start as i64))
+    }
+
+    /// Whether object `id` holds bytes the volume may not have yet (a dirty
+    /// or writably mapped cache).
+    pub(crate) fn shm_changed(&self, id: u64) -> bool {
+        self.shm.objs.get(&id).is_some_and(|o| o.dirty || o.wmapped)
+    }
+
+    // ---- private views (PUI-50) ---------------------------------------------------
+
+    /// Bring the private views of `only` (every object: `None`) in the
+    /// address space of thread `tid` in step with the objects' pages.
+    pub(crate) fn cow_sync_tid(&mut self, tid: Id, only: Option<u64>) {
+        if let Some(id) = self.pid_of(tid).ok().and_then(|pid| self.procs.get(&pid)).map(|p| p.mm) {
+            self.cow_sync_slot(id, only);
+        }
+    }
+
+    /// The same for address space `id` (if it is not checked out).
+    pub(crate) fn cow_sync_slot(&mut self, id: u64, only: Option<u64>) {
+        let shm = &self.shm;
+        let Some(mm) = self.mms.get_mut(&id).and_then(|s| s.mm.as_mut()) else { return };
+        if mm.has_cow() {
+            sync_views(&shm.objs, mm, |o| only.is_none_or(|x| x == o));
+        }
+    }
+
+    /// Bring every private view of an object whose size changed in step
+    /// with it (after a resize; again at the next system call or fault while
+    /// a fork had a space out, which then still shows the old pages).
+    pub(crate) fn cow_refresh(&mut self) {
+        if self.shm.cow_dirty.is_empty() {
+            return;
+        }
+        let shm = &self.shm;
+        let mut busy = false;
+        for slot in self.mms.values_mut() {
+            match slot.mm.as_mut() {
+                Some(mm) if mm.has_cow() => sync_views(&shm.objs, mm, |o| shm.cow_dirty.contains(&o)),
+                Some(_) => {}
+                None => busy = true,
+            }
+        }
+        if !busy {
+            // (A fresh set: a `BTreeSet` keeps its root node.)
+            self.shm.cow_dirty = BTreeSet::new();
+        }
     }
 
     // ---- file caches ---------------------------------------------------------------
@@ -590,10 +687,14 @@ impl<S: UserSpace> Linux<S> {
             }
         }
         let mut mapped = BTreeSet::new();
+        let mut viewed = BTreeSet::new();
         let mut busy = false;
         for slot in self.mms.values() {
             match &slot.mm {
-                Some(mm) => mapped.extend(mm.device_ids().map(|(id, _)| id)),
+                Some(mm) => {
+                    mapped.extend(mm.device_ids().map(|(id, _)| id));
+                    viewed.extend(mm.cow_objects());
+                }
                 None => busy = true,
             }
         }
@@ -607,15 +708,19 @@ impl<S: UserSpace> Linux<S> {
             .objs
             .iter()
             .filter(|(id, o)| {
-                let in_use = match o.file {
-                    Some(b) => files.contains(&b.obj),
-                    None => referenced.contains(id),
-                };
+                // A private view keeps its object (and its file's cache, so
+                // every write to the file goes through the pages it shows).
+                let in_use = viewed.contains(id)
+                    || match o.file {
+                        Some(b) => files.contains(&b.obj),
+                        None => referenced.contains(id),
+                    };
                 !in_use && !o.pages.iter().any(|p| mapped.contains(&p.id()))
             })
             .map(|(&id, _)| id)
             .collect();
         for id in dead {
+            self.shm.cow_dirty.remove(&id);
             let Some(o) = self.shm.objs.remove(&id) else { continue };
             self.shm.pages -= o.pages.len();
             if let Some(b) = o.file {
@@ -644,5 +749,23 @@ impl<S: UserSpace> Linux<S> {
     /// Shared objects and the pages they hold (leak accounting).
     pub fn shm_residue(&self) -> (usize, usize) {
         (self.shm.objs.len(), self.shm.pages)
+    }
+}
+
+/// Bring `mm`'s private views of the objects `which` selects in step with
+/// those objects' pages (an object gone: nothing shows any more).
+fn sync_views<S: UserSpace>(
+    objs: &BTreeMap<u64, Shm<S::Shared>>,
+    mm: &mut crate::mm::Mm<S>,
+    which: impl Fn(u64) -> bool,
+) {
+    for obj in mm.cow_objects() {
+        if !which(obj) {
+            continue;
+        }
+        match objs.get(&obj) {
+            Some(o) => mm.cow_sync(obj, &o.pages, o.size),
+            None => mm.cow_sync(obj, &[], 0),
+        }
     }
 }

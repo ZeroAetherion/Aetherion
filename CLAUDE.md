@@ -1144,7 +1144,11 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         free blocks, fstatfs, /proc's magic (src/statfs.rs, safe; `sys::statfs`),
                         `procself` (PUI-49): /proc/self, exe, cwd links to lstat, realpath of
                         /proc/self/exe, a bare-name PATH launch finding itself (src/procself.rs,
-                        safe); the `big`
+                        safe), `privmap` (PUI-50): MAP_PRIVATE file mappings over the file's
+                        page cache: privprobe's six cases (named / unlinked, r-- / rw-, changed
+                        through MAP_SHARED or pwrite, a forked or SCM_RIGHTS-fed client), copy on
+                        write, mprotect to writable, growth, fork (src/privmap.rs, safe;
+                        `sys::Mapping::private`); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1389,7 +1393,12 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # takes >= 256 of them, fstatfs agrees, /proc 0x9fa0 with 0 blocks,
                                # ENOENT); `nt-test procself` 3 runs (PUI-49: lstat of /proc/self, exe,
                                # cwd S_IFLNK, stat follows, realpath(/proc/self/exe) = /bin/nt-test, a
-                               # bare-name PATH launch resolving itself); 240 s limit),
+                               # bare-name PATH launch resolving itself); `nt-test privmap` 3 runs (PUI-50:
+                               # private views see later MAP_SHARED writes and pwrite, named and unlinked,
+                               # in a forked / SCM_RIGHTS-fed client, copy on write and mprotect R -> RW
+                               # never reaching the file, ftruncate growth, fork; >= 9 private views per
+                               # run, no shared memory, backing or orphan left; the third leaving every
+                               # count as the second); 240 s limit),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1771,8 +1780,10 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     `LINUX`, no other lock) and back in `job_done`; with no process left the pool goes to
     `Deferred` (freed with `LINUX` dropped), so between-run counts never depend on how many fills
     overlapped. `linux::wait` reaps through `with_linux` so that happens before it returns. A pinned chunk whose digest no longer matches (the file changed)
-    fails: `SIGBUS` (`BUS_ADRERR`) on a fault, `EFAULT` on a copy. File mmaps have no digests
-    (Linux semantics: a read-only private mapping sees the live file until a page is filled).
+    fails: `SIGBUS` (`BUS_ADRERR`) on a fault, `EFAULT` on a copy. File mmaps have no digests.
+    Non-executable `MAP_PRIVATE` file mappings are views of the page cache (PUI-50: see the
+    Shared memory bullet); only executable ones and files the cache refuses take the
+    paths here.
   - Writable file-backed pages are always populated (eager `.data`, eager writable private
     mmaps, `mprotect` adding WRITE fills its range first), so `copy_out` never needs a fill.
     A writable private file mapping reads at most 64 MiB of the file (`MAX_FILE_MAP`; needing
@@ -2065,6 +2076,20 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   same pages, and it dies with its last mapping. Like every shared mapping it keeps the permissions it
   was mapped with (`mprotect` to others `EINVAL`, `mremap` `EINVAL`); a `PROT_NONE` one stays a
   private reservation. `Linux::shm_residue()` must be `(0, 0)` once every process is gone.
+  **Private file mappings (PUI-50, `Mm` CoW pieces):** a non-executable `MAP_PRIVATE` mapping of a
+  volume file or a memfd is a *view* of its cache object (`shm_mmap(shared = false)`; the cache is
+  made at `mmap`): each page shows the object's 1-page chunk, mapped **r--** on a read fault, so
+  `write`/`pwrite`/`ftruncate` and every `MAP_SHARED` mapping (any process) are seen at once, as on
+  Linux (Wine 11's registry and class sections depend on it). A write fault, an exec fault, a kernel
+  copy-out or `mprotect` adding `PROT_EXEC` copies the page into a private one (`cow_copy`): the
+  object and the file are never written through a private mapping, `mprotect` to rw- included.
+  Pages past the object's end have no chunk (`SIGBUS`); size changes resync every view
+  (`cow_dirty` / `cow_refresh`, also at syscall and #PF entry, so a space checked out by a fork
+  catches up). `fork` children share the unwritten views and copy their private pages; `mremap`,
+  `munmap`, `MADV_DONTNEED` (back to the object) and checkpoints (`Src::Shown`) know them; an
+  object stays while any `Mm` views it (`cow_objects`), so an unlinked file lives until its last
+  view goes. Executable private mappings are copies (of the cache if it was changed); a file the
+  cache refuses (> 64 MiB) takes the demand-fill path. `Stats::cow_maps` counts views.
 - **Shared futexes** (`linux-abi/futex.rs`, v4.2.1): a futex without `FUTEX_PRIVATE_FLAG` whose word
   lies in shared memory (a memfd, a file cache, anonymous shared memory, a DRM buffer: `Mm::shared_word`)
   is queued by `(futex::SHARED | memory id, offset in it)`, as Linux keys it by the page, so every

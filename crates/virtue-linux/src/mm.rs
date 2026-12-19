@@ -37,6 +37,18 @@
 //!   how the frame exposes shared memory to the kernel. The same mappings
 //!   carry `memfd` pages, `MAP_SHARED` file caches ([`crate::shm`]) and
 //!   Ring-3 mesh lanes ([`crate::netdev`]).
+//! * **Copy-on-write file pages** (PUI-50): a private, non-executable
+//!   mapping of a volume file or memfd is a *CoW piece* over the object's
+//!   shared pages ([`crate::shm`]), as Linux's private mappings share the
+//!   page cache. Each page of it the object holds is a 1-page shared chunk
+//!   (an entry kept in step with the object by [`Mm::cow_sync`]), mapped
+//!   **r--** on the first read, so later changes to the file (`write`,
+//!   another process's `MAP_SHARED` stores) show at once. The first write
+//!   (a fault, a kernel copy out, `mprotect` adding `PROT_EXEC`) copies
+//!   the page into a private page of this process alone: neither the file
+//!   nor any other mapping ever sees it. A page past the end of the object
+//!   has no entry and faults with `SIGBUS`, as on Linux. Entries are not
+//!   private memory (not counted in [`Mm::pages`]); `fork` shares them.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -435,6 +447,24 @@ pub enum VmaKind {
     Device,
 }
 
+/// `[start, end)` shows shared object `obj`'s pages from byte `off` on,
+/// until a page is written (PUI-50).
+#[derive(Clone, Copy, Debug)]
+struct CowPiece {
+    end: u64,
+    obj: u64,
+    off: u64,
+}
+
+/// A page of a [`CowPiece`] that still shows the object's page.
+#[derive(Clone)]
+struct CowPage<M> {
+    /// The object's page (a 1-page chunk).
+    mem: M,
+    /// Mapped r-- in the space (else mapped on the next read fault).
+    mapped: bool,
+}
+
 /// One device mapping: chunks of shared memory mapped back to back.
 struct DeviceMap<M> {
     end: u64,
@@ -460,6 +490,12 @@ pub struct Mm<S: UserSpace> {
     mapped: BTreeMap<u64, Prot>,
     parked: BTreeMap<u64, S::Page>,
     devices: BTreeMap<u64, DeviceMap<S::Shared>>,
+    /// Copy-on-write views of shared objects (non-overlapping, disjoint
+    /// from `pieces`).
+    cow_pieces: BTreeMap<u64, CowPiece>,
+    /// Pages of `cow_pieces` still showing the object (neither copied nor
+    /// past its end).
+    cow: BTreeMap<u64, CowPage<S::Shared>>,
     /// File bytes behind address ranges (non-overlapping).
     pieces: BTreeMap<u64, Piece>,
     /// Mapped pages filled from a backing and never writable since.
@@ -486,6 +522,8 @@ pub struct Mm<S: UserSpace> {
     pub prefilled: u64,
     /// Areas `mremap` moved (pages carried, never copied).
     pub moved_areas: u64,
+    /// Copy-on-write pages copied for this process (PUI-50).
+    pub cow_copies: u64,
     /// PUI-42: W+X private areas allowed (`PR_AETHERION_WX`; one way, gone
     /// with the memory at `execve`).
     wx: bool,
@@ -527,6 +565,8 @@ impl<S: UserSpace> Mm<S> {
             mapped: BTreeMap::new(),
             parked: BTreeMap::new(),
             devices: BTreeMap::new(),
+            cow_pieces: BTreeMap::new(),
+            cow: BTreeMap::new(),
             pieces: BTreeMap::new(),
             clean: BTreeSet::new(),
             failed: BTreeSet::new(),
@@ -539,6 +579,7 @@ impl<S: UserSpace> Mm<S> {
             file_fills: 0,
             prefilled: 0,
             moved_areas: 0,
+            cow_copies: 0,
             wx: false,
         }
     }
@@ -749,6 +790,7 @@ impl<S: UserSpace> Mm<S> {
             self.drop_page(p);
         }
         self.trim_pieces(start, end);
+        self.trim_cow(start, end);
         let failed: Vec<u64> = self.failed.range(start..end).copied().collect();
         for p in failed {
             self.failed.remove(&p);
@@ -1046,6 +1088,146 @@ impl<S: UserSpace> Mm<S> {
         out
     }
 
+    // ---- copy-on-write views of shared objects (PUI-50) ----------------------
+
+    /// Make `[start, start + len)` (inside an area, nothing populated there)
+    /// a copy-on-write view of shared object `obj` from byte `off` on (page
+    /// aligned). Its pages show the object once [`cow_sync`](Self::cow_sync)
+    /// handed them over.
+    pub fn add_cow_piece(&mut self, start: u64, len: u64, off: u64, obj: u64) {
+        if len > 0 {
+            self.trim_cow(start, start + len);
+            self.cow_pieces.insert(start, CowPiece { end: start + len, obj, off });
+        }
+    }
+
+    /// The shared objects copy-on-write views show (each once).
+    pub fn cow_objects(&self) -> BTreeSet<u64> {
+        self.cow_pieces.values().map(|p| p.obj).collect()
+    }
+
+    /// Whether any copy-on-write view is mapped.
+    pub fn has_cow(&self) -> bool {
+        !self.cow_pieces.is_empty()
+    }
+
+    /// Pages that still show a shared object (`/proc` and the tests).
+    pub fn cow_pages(&self) -> usize {
+        self.cow.len()
+    }
+
+    /// The memory id of the chunk the view page at `va` shows, if it has one.
+    #[cfg(test)]
+    pub(crate) fn cow_shows(&self, va: u64) -> Option<u64> {
+        self.cow.get(&page_down(va)).map(|c| seraph_gpu::Memory::id(&c.mem))
+    }
+
+    /// Bring every view of object `obj` in step with its pages now: `pages`
+    /// (1-page chunks, back to back from byte 0), of which the first
+    /// `page_up(size) / PAGE` hold the object. A page the process copied
+    /// keeps its copy; one whose object page changed (truncated and grown
+    /// again) or went past the end lets the old one go (unmapped first).
+    pub fn cow_sync(&mut self, obj: u64, pages: &[S::Shared], size: u64) {
+        let held = ((page_up(size) / PAGE) as usize).min(pages.len());
+        let views: Vec<(u64, CowPiece)> =
+            self.cow_pieces.iter().filter(|(_, p)| p.obj == obj).map(|(&s, &p)| (s, p)).collect();
+        for (s, p) in views {
+            let mut va = s;
+            while va < p.end {
+                let private = self.mapped.contains_key(&va) || self.parked.contains_key(&va);
+                let index = ((p.off + (va - s)) / PAGE) as usize;
+                let want = (!private && index < held && self.vma(va).is_some()).then(|| &pages[index]);
+                let same = match (self.cow.get(&va), want) {
+                    (Some(c), Some(w)) => seraph_gpu::Memory::id(&c.mem) == seraph_gpu::Memory::id(w),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    self.drop_cow(va);
+                    if let Some(w) = want {
+                        self.cow.insert(va, CowPage { mem: w.clone(), mapped: false });
+                    }
+                }
+                va += PAGE;
+            }
+        }
+    }
+
+    /// Let the object page shown at `va` go (unmapped first).
+    fn drop_cow(&mut self, va: u64) {
+        if let Some(c) = self.cow.remove(&va)
+            && c.mapped
+        {
+            self.space.unmap_shared(va);
+        }
+    }
+
+    /// Cut `[start, end)` out of the copy-on-write views.
+    fn trim_cow(&mut self, start: u64, end: u64) {
+        let hit: Vec<u64> = self.cow_pieces.range(..end).filter(|(_, p)| p.end > start).map(|(&s, _)| s).collect();
+        for s in hit {
+            let Some(p) = self.cow_pieces.remove(&s) else { continue };
+            if s < start {
+                self.cow_pieces.insert(s, CowPiece { end: start, ..p });
+            }
+            if p.end > end {
+                self.cow_pieces.insert(end, CowPiece { end: p.end, off: p.off + (end - s), obj: p.obj });
+            }
+        }
+        let pages: Vec<u64> = self.cow.range(start..end).map(|(&va, _)| va).collect();
+        for va in pages {
+            self.drop_cow(va);
+        }
+    }
+
+    /// Cut the view containing `at` (strictly inside) in two.
+    fn split_cow(&mut self, at: u64) {
+        if let Some((&s, &p)) = self.cow_pieces.range(..at).next_back()
+            && p.end > at
+        {
+            self.cow_pieces.insert(s, CowPiece { end: at, ..p });
+            self.cow_pieces.insert(at, CowPiece { end: p.end, off: p.off + (at - s), obj: p.obj });
+        }
+    }
+
+    /// Whether `page` lies in a copy-on-write view.
+    fn in_cow(&self, page: u64) -> bool {
+        self.cow_pieces.range(..=page).next_back().is_some_and(|(_, p)| p.end > page)
+    }
+
+    /// Whether a page of `[start, end)` shows a shared object.
+    fn touches_cow(&self, start: u64, end: u64) -> bool {
+        self.cow.range(page_down(start)..end).next().is_some()
+    }
+
+    /// The copy on write: `page` (showing an object page) becomes a private
+    /// page of this process with the same bytes, mapped `prot` (`NONE`:
+    /// parked). The private page is made before the object's is unmapped,
+    /// so a failure leaves the page showing the object.
+    fn cow_copy(&mut self, page: u64, prot: Prot) -> Result<(), Errno> {
+        self.charge()?;
+        let Some(c) = self.cow.get(&page) else { return Err(EFAULT) };
+        let mut buf = alloc::vec![0u8; PAGE as usize];
+        crate::shm::mem_read(core::slice::from_ref(&c.mem), 0, &mut buf);
+        let p = self.space.alloc_page(&buf)?;
+        let c = self.cow.remove(&page).ok_or(EFAULT)?;
+        if c.mapped {
+            self.space.unmap_shared(page);
+        }
+        if prot == Prot::NONE {
+            self.parked.insert(page, p);
+        } else if let Err(e) = self.space.map(page, p, prot) {
+            // The space gave the page back: show the object again.
+            self.cow.insert(page, CowPage { mem: c.mem, mapped: false });
+            return Err(e);
+        } else {
+            self.mapped.insert(page, prot);
+        }
+        self.cow_copies += 1;
+        self.note_peak();
+        Ok(())
+    }
+
     /// A free range of `len` bytes below the mmap top (highest first).
     fn find_free(&self, len: u64) -> Option<u64> {
         let mut top = MMAP_TOP;
@@ -1273,6 +1455,13 @@ impl<S: UserSpace> Mm<S> {
             let p = Piece { end: new_end, ..p.clone() };
             self.pieces.insert(ps, p);
         }
+        // A copy-on-write view grows too (the object's next pages show once
+        // it is synced again).
+        if let Some((&ps, &p)) = self.cow_pieces.range(..end).next_back()
+            && p.end == end
+        {
+            self.cow_pieces.insert(ps, CowPiece { end: new_end, ..p });
+        }
     }
 
     /// Cut the file piece containing `at` (strictly inside) in two.
@@ -1309,6 +1498,25 @@ impl<S: UserSpace> Mm<S> {
         for s in pieces {
             if let Some(p) = self.pieces.remove(&s) {
                 self.pieces.insert(shift(s), Piece { end: shift(p.end), ..p });
+            }
+        }
+        // Copy-on-write views move with their object pages (mapped again on
+        // the next read fault).
+        self.split_cow(from);
+        self.split_cow(end);
+        let views: Vec<u64> = self.cow_pieces.range(from..end).map(|(&s, _)| s).collect();
+        for s in views {
+            if let Some(p) = self.cow_pieces.remove(&s) {
+                self.cow_pieces.insert(shift(s), CowPiece { end: shift(p.end), ..p });
+            }
+        }
+        let shown: Vec<u64> = self.cow.range(from..end).map(|(&va, _)| va).collect();
+        for va in shown {
+            if let Some(c) = self.cow.remove(&va) {
+                if c.mapped {
+                    self.space.unmap_shared(va);
+                }
+                self.cow.insert(shift(va), CowPage { mem: c.mem, mapped: false });
             }
         }
         let mapped: Vec<(u64, Prot)> = self.mapped.range(from..end).map(|(&p, &r)| (p, r)).collect();
@@ -1384,12 +1592,32 @@ impl<S: UserSpace> Mm<S> {
                 return Err(ENOMEM);
             }
         }
+        // Shared memory is never executable: pages showing an object are
+        // copied first (room for them is checked now).
+        if prot.contains(Prot::EXEC) && self.private_pages() + self.cow.range(addr..end).count() > MAX_PAGES {
+            return Err(ENOMEM);
+        }
         self.split(addr);
         self.split(end);
         let starts: Vec<u64> = self.vmas.range(addr..end).map(|(&s, _)| s).collect();
         for s in starts {
             if let Some(v) = self.vmas.get_mut(&s) {
                 v.prot = prot;
+            }
+        }
+        // Pages showing an object stay r-- (a write copies them) unless the
+        // range becomes executable (copied now, parked: mapped just below)
+        // or PROT_NONE (unmapped, shown again by a later read).
+        let shown: Vec<u64> = self.cow.range(addr..end).map(|(&va, _)| va).collect();
+        for va in shown {
+            if prot.contains(Prot::EXEC) {
+                self.cow_copy(va, Prot::NONE)?;
+            } else if prot == Prot::NONE
+                && let Some(c) = self.cow.get_mut(&va)
+                && c.mapped
+            {
+                c.mapped = false;
+                self.space.unmap_shared(va);
             }
         }
         for p in self.pages_in(addr, end) {
@@ -1446,6 +1674,24 @@ impl<S: UserSpace> Mm<S> {
         if self.failed.contains(&page) {
             return Err(EIO);
         }
+        // A copy-on-write view: a read shows the object's page (r--), a
+        // write or an instruction fetch copies it; past the end of the
+        // object, SIGBUS.
+        if let Some(c) = self.cow.get_mut(&page) {
+            if access == Access::Read {
+                if !c.mapped {
+                    self.space.map_shared(page, &c.mem, false)?;
+                    c.mapped = true;
+                }
+                return Ok(());
+            }
+            self.cow_copy(page, v.prot)?;
+            self.demand_faults += 1;
+            return Ok(());
+        }
+        if self.in_cow(page) {
+            return Err(EIO);
+        }
         if let Some(req) = self.fill_req(page) {
             self.want = Some(Box::new(req));
             return Err(EFILL);
@@ -1492,6 +1738,9 @@ impl<S: UserSpace> Mm<S> {
         for &p in self.mapped.range(start..end).map(|(p, _)| p).chain(self.parked.range(start..end).map(|(p, _)| p)) {
             set(p);
         }
+        for &p in self.cow.range(start..end).map(|(p, _)| p) {
+            set(p);
+        }
         for (&s, v) in self.vmas.range(..end).filter(|(_, v)| v.end > start && v.kind == VmaKind::Device) {
             let mut p = s.max(start);
             while p < v.end.min(end) {
@@ -1513,7 +1762,10 @@ impl<S: UserSpace> Mm<S> {
             .pages_in(start, end)
             .into_iter()
             .filter(|&p| {
+                // A private file page the process wrote goes back to showing
+                // the file (Linux's MADV_DONTNEED of a private mapping).
                 self.clean.contains(&p)
+                    || self.in_cow(p)
                     || self
                         .vma(p)
                         .is_some_and(|(_, v)| matches!(v.kind, VmaKind::Anon | VmaKind::Heap | VmaKind::Stack))
@@ -1576,7 +1828,7 @@ impl<S: UserSpace> Mm<S> {
     /// mappings are read as atomics.
     pub fn copy_in(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), Errno> {
         let end = addr.checked_add(buf.len() as u64).ok_or(EFAULT)?;
-        if !self.touches_device(addr, end) {
+        if !self.touches_device(addr, end) && !self.touches_cow(addr, end) {
             self.ensure(addr, buf.len(), Access::Read)?;
             return self.space.read(addr, buf).map_err(|_| EFAULT);
         }
@@ -1591,7 +1843,12 @@ impl<S: UserSpace> Mm<S> {
             } else {
                 let k = ((page_down(va) + PAGE - va) as usize).min(rest);
                 self.ensure(va, k, Access::Read)?;
-                self.space.read(va, &mut buf[done..done + k]).map_err(|_| EFAULT)?;
+                if let Some(c) = self.cow.get(&page_down(va)) {
+                    // An object's page (read as atomics, like a device's).
+                    crate::shm::mem_read(core::slice::from_ref(&c.mem), va % PAGE, &mut buf[done..done + k]);
+                } else {
+                    self.space.read(va, &mut buf[done..done + k]).map_err(|_| EFAULT)?;
+                }
                 done += k;
             }
         }
@@ -1843,6 +2100,10 @@ impl<S: UserSpace> Mm<S> {
         let strip = |p: Prot| if p.is_wx() && !wx { Prot::RW } else { p };
         m.vmas = self.vmas.iter().map(|(&s, v)| (s, Vma { prot: strip(v.prot), ..*v })).collect();
         m.pieces = self.pieces.clone();
+        // Pages still showing an object show it in the child too (mapped
+        // there on its first read); copied ones are private pages, below.
+        m.cow_pieces = self.cow_pieces.clone();
+        m.cow = self.cow.iter().map(|(&va, c)| (va, CowPage { mem: c.mem.clone(), mapped: false })).collect();
         m.failed = self.failed.clone();
         m.brk_start = self.brk_start;
         m.brk = self.brk;
@@ -1910,6 +2171,7 @@ impl<S: UserSpace> Mm<S> {
             Mapped(Prot),
             Parked,
             Unfilled(Prot),
+            Shown(Prot),
         }
         let mut all: BTreeMap<u64, Src> = BTreeMap::new();
         for (&va, &p) in &self.mapped {
@@ -1917,6 +2179,12 @@ impl<S: UserSpace> Mm<S> {
         }
         for &va in self.parked.keys() {
             all.insert(va, Src::Parked);
+        }
+        // Pages showing an object: their bytes now (the checkpoint's own).
+        for &va in self.cow.keys() {
+            if let Some((_, v)) = self.vma(va) {
+                all.insert(va, Src::Shown(v.prot));
+            }
         }
         for (&s, p) in &self.pieces {
             let mut page = page_down(s);
@@ -1946,6 +2214,11 @@ impl<S: UserSpace> Mm<S> {
                     let p = self.parked.get(&va).ok_or_else(|| unreadable(va))?;
                     self.space.page_bytes(p, &mut buf);
                     f(va, Prot::NONE, &buf)?;
+                }
+                Src::Shown(prot) => {
+                    let c = self.cow.get(&va).ok_or_else(|| unreadable(va))?;
+                    crate::shm::mem_read(core::slice::from_ref(&c.mem), 0, &mut buf);
+                    f(va, prot, &buf)?;
                 }
                 Src::Unfilled(prot) => {
                     // This page and the unfilled ones right after it that
@@ -2038,6 +2311,12 @@ impl<S: UserSpace> Mm<S> {
                 self.space.unmap_shared(va);
             }
         }
+        for (va, c) in core::mem::take(&mut self.cow) {
+            if c.mapped {
+                self.space.unmap_shared(va);
+            }
+        }
+        self.cow_pieces.clear();
         self.vmas.clear();
         self.space
     }
@@ -2656,6 +2935,127 @@ mod tests {
         assert_eq!(Arc::strong_count(&b), 1);
         m.release();
         assert_eq!(s.live(), 0);
+    }
+
+    /// `n` one-page chunks holding `fill(i)` at their start.
+    fn chunks(n: usize, fill: impl Fn(usize) -> u8) -> Vec<seraph_gpu::soft::SoftMemory> {
+        (0..n)
+            .map(|i| {
+                let c = seraph_gpu::soft::SoftMemory::new(1);
+                crate::shm::mem_write(core::slice::from_ref(&c), 0, &[fill(i); 8]);
+                c
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cow_views_show_the_object_until_written_and_follow_its_size() {
+        let (mut m, s) = mm();
+        let pages = chunks(3, |i| b'a' + i as u8);
+        let a = m.map_anon(0, 4 * PAGE, Prot::RW, VmaKind::File, false, false).unwrap();
+        // Offset one page into the object: the view shows pages 1 and 2, then
+        // the end of the object (3 * PAGE): its last page is past the end.
+        m.add_cow_piece(a, 4 * PAGE, PAGE, 7);
+        m.cow_sync(7, &pages, 3 * PAGE);
+        assert_eq!(m.cow_pages(), 2);
+        assert_eq!(m.cow_shows(a), Some(seraph_gpu::Memory::id(&pages[1])));
+        let mut b = [0u8; 8];
+        m.copy_in(a + PAGE, &mut b).unwrap();
+        assert_eq!(b, [b'c'; 8]);
+        assert_eq!(m.fault(a + 2 * PAGE, Access::Read), Err(EIO), "past the end: SIGBUS");
+        assert_eq!(m.copy_in(a + 2 * PAGE, &mut b), Err(EFAULT));
+        // A store to the object shows; a read maps it r--, nothing private.
+        crate::shm::mem_write(core::slice::from_ref(&pages[1]), 0, b"STORED!!");
+        m.fault(a, Access::Read).unwrap();
+        assert_eq!(s.shared_at(a).map(|x| x.1), Some(false));
+        assert_eq!((m.private_pages(), s.live()), (0, 0));
+        m.copy_in(a, &mut b).unwrap();
+        assert_eq!(&b, b"STORED!!");
+        // The first write copies it.
+        m.copy_out(a + 4, b"MINE").unwrap();
+        assert!(s.shared_at(a).is_none());
+        assert_eq!((m.private_pages(), m.cow_pages(), m.cow_copies), (1, 1, 1));
+        crate::shm::mem_write(core::slice::from_ref(&pages[1]), 0, b"later...");
+        m.copy_in(a, &mut b).unwrap();
+        assert_eq!(&b, b"STORMINE", "the copy is the process's own");
+        // Truncated to one page and grown again with a fresh page: the view
+        // lets the old one go and shows the new one; the copy stays.
+        m.fault(a + PAGE, Access::Read).unwrap();
+        m.cow_sync(7, &pages[..1], PAGE);
+        assert_eq!(m.cow_pages(), 0);
+        assert!(s.shared_at(a + PAGE).is_none(), "unmapped first");
+        assert_eq!(m.fault(a + PAGE, Access::Read), Err(EIO));
+        let grown = [pages[0].clone(), pages[1].clone(), chunks(1, |_| b'z').remove(0)];
+        m.cow_sync(7, &grown, 3 * PAGE);
+        m.copy_in(a + PAGE, &mut b).unwrap();
+        assert_eq!(b, [b'z'; 8]);
+        m.copy_in(a, &mut b).unwrap();
+        assert_eq!(&b, b"STORMINE");
+        // An object that went: nothing shows.
+        m.cow_sync(7, &[], 0);
+        assert_eq!(m.cow_pages(), 0);
+        m.release();
+        assert_eq!((s.live(), s.shared_maps()), (0, 0));
+    }
+
+    #[test]
+    fn cow_views_fork_move_and_checkpoint() {
+        let (mut m, s) = mm();
+        let pages = chunks(4, |i| b'0' + i as u8);
+        let a = m.map_anon(0, 4 * PAGE, Prot::READ, VmaKind::File, false, false).unwrap();
+        m.add_cow_piece(a, 4 * PAGE, 0, 9);
+        m.cow_sync(9, &pages, 4 * PAGE);
+        m.fault(a, Access::Read).unwrap();
+        assert_eq!(m.fault(a, Access::Write), Err(EFAULT), "r--: SIGSEGV, nothing copied");
+        assert_eq!(m.mprotect(a + PAGE, PAGE, Prot::RW), Ok(()));
+        m.copy_out(a + PAGE, b"w").unwrap();
+        // A fork shares the shown pages (unmapped there until read) and
+        // copies the written one.
+        let cs = MockSpace::default();
+        let mut c = m.fork(cs.clone(), false).unwrap();
+        assert_eq!((c.cow_pages(), c.private_pages(), cs.shared_maps()), (3, 1, 0));
+        let mut b = [0u8; 1];
+        c.copy_in(a + PAGE, &mut b).unwrap();
+        assert_eq!(&b, b"w");
+        crate::shm::mem_write(core::slice::from_ref(&pages[2]), 0, b"!");
+        c.copy_in(a + 2 * PAGE, &mut b).unwrap();
+        assert_eq!(&b, b"!", "the child follows the object too");
+        // A checkpoint copies what the pages show now.
+        let mut seen = Vec::new();
+        m.for_each_page(
+            |_| Ok::<_, ()>(Vec::new()),
+            |va, p, d| {
+                seen.push((va, p, d[0]));
+                Ok(())
+            },
+            |_| (),
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (a, Prot::READ, b'0'),
+                (a + PAGE, Prot::RW, b'w'),
+                (a + 2 * PAGE, Prot::READ, b'!'),
+                (a + 3 * PAGE, Prot::READ, b'3')
+            ]
+        );
+        // Moved (one area again first): the views move with their pages
+        // (mapped again on a read).
+        m.mprotect(a, 4 * PAGE, Prot::READ).unwrap();
+        let to = m.mremap(a, 4 * PAGE, 4 * PAGE, 3, a + 64 * PAGE).unwrap();
+        assert!(s.shared_at(a).is_none());
+        assert_eq!(m.cow_shows(to + 3 * PAGE), Some(seraph_gpu::Memory::id(&pages[3])));
+        m.copy_in(to + 2 * PAGE, &mut b).unwrap();
+        assert_eq!(&b, b"!");
+        m.copy_in(to + PAGE, &mut b).unwrap();
+        assert_eq!(&b, b"w");
+        // Unmapping part of it trims the view.
+        m.munmap(to, 2 * PAGE).unwrap();
+        assert_eq!((m.cow_pages(), m.private_pages()), (2, 0));
+        m.release();
+        c.release();
+        assert_eq!((s.live(), s.shared_maps(), cs.live(), cs.shared_maps()), (0, 0, 0, 0));
     }
 
     #[test]

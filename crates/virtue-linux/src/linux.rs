@@ -465,6 +465,9 @@ pub struct Stats {
     pub checkpoint_forks: u64,
     /// `mremap` calls that moved a mapping (its pages carried, not copied).
     pub mremap_moves: u64,
+    /// Private mappings made over a shared object's pages (PUI-50: they see
+    /// the object change until they write a page).
+    pub cow_maps: u64,
     /// Processes that enabled the W^X compatibility opt-in (PUI-42).
     pub wx_enabled: u64,
     /// Processes killed because a page fault found no memory (PUI-43).
@@ -1717,6 +1720,9 @@ impl<S: UserSpace> Linux<S> {
         let mut unreadable = false;
         let mut oom = false;
         if vector == 14 {
+            // Private views of an object whose size changed while a fork had
+            // a space out are brought in step first (PUI-50).
+            self.cow_refresh();
             let access = if error_code & 0x10 != 0 {
                 Access::Exec
             } else if error_code & 2 != 0 {
@@ -1913,6 +1919,8 @@ impl<S: UserSpace> Linux<S> {
             }
         }
         let fresh = pending.is_none() && !again;
+        // Private views left behind by a fork's copy (PUI-50).
+        self.cow_refresh();
         self.rewind_jobs(tid);
         self.caller = tid;
         self.now = host.now_ns();

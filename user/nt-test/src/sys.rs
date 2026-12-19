@@ -39,6 +39,7 @@ mod nr {
     pub const MMAP: u64 = 9;
     pub const MPROTECT: u64 = 10;
     pub const MUNMAP: u64 = 11;
+    pub const MADVISE: u64 = 28;
     pub const RT_SIGACTION: u64 = 13;
     pub const EXIT_GROUP: u64 = 231;
     pub const GETPID: u64 = 39;
@@ -233,10 +234,16 @@ pub fn memfd_create(name: &std::ffi::CStr) -> Result<OwnedFd, Errno> {
 }
 
 /// A shared mapping of a device descriptor (rw-), seen as 64-bit atomics
-/// (the kernel and devices write it concurrently). Unmapped on drop.
+/// (the kernel and devices write it concurrently), or a private file
+/// mapping ([`Mapping::private`], PUI-50: the file's own pages until this
+/// process writes one, so other processes write it concurrently too).
+/// Unmapped on drop.
 pub struct Mapping {
     ptr: *mut AtomicU64,
     len: usize,
+    /// Mapped writable: [`write`](Self::write) refuses a read-only mapping
+    /// (it only ever loads from one).
+    writable: bool,
 }
 
 // SAFETY: the mapping is plain memory exposed only as atomics; moving the
@@ -260,7 +267,7 @@ impl Mapping {
             return Err(EINVAL);
         }
         let va = ret(raw(nr::MMAP, [0, len as u64, prot, MAP_SHARED, fd.as_raw_fd() as u64, off]))?;
-        Ok(Self { ptr: va as *mut AtomicU64, len })
+        Ok(Self { ptr: va as *mut AtomicU64, len, writable: true })
     }
 
     /// `mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS)`:
@@ -271,7 +278,37 @@ impl Mapping {
             return Err(EINVAL);
         }
         let va = ret(raw(nr::MMAP, [0, len as u64, PROT_RW, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]))?;
-        Ok(Self { ptr: va as *mut AtomicU64, len })
+        Ok(Self { ptr: va as *mut AtomicU64, len, writable: true })
+    }
+
+    /// PUI-50: `mmap(NULL, len, PROT_READ [| PROT_WRITE], MAP_PRIVATE, fd,
+    /// off)`: the file's own pages until this process writes one (copy on
+    /// write); later changes to the file show in every page not written.
+    pub fn private(fd: &impl AsRawFd, off: u64, len: usize, writable: bool) -> Result<Self, Errno> {
+        const MAP_PRIVATE: u64 = 2;
+        if len == 0 || len % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let prot = if writable { PROT_RW } else { PROT_READ };
+        let va = ret(raw(nr::MMAP, [0, len as u64, prot, MAP_PRIVATE, fd.as_raw_fd() as u64, off]))?;
+        Ok(Self { ptr: va as *mut AtomicU64, len, writable })
+    }
+
+    /// `mprotect` the whole mapping to `prot` (`PROT_READ` = 1, `PROT_WRITE`
+    /// = 2; kept). [`write`](Self::write) follows the new permission.
+    pub fn protect(&mut self, prot: u64) -> Result<(), Errno> {
+        ret(raw(nr::MPROTECT, [self.ptr as u64, self.len as u64, prot, 0, 0, 0]))?;
+        self.writable = prot & 2 != 0;
+        Ok(())
+    }
+
+    /// `madvise(MADV_DONTNEED)` of `len` bytes from byte `off` (page aligned).
+    pub fn dont_need(&self, off: usize, len: usize) -> Result<(), Errno> {
+        const MADV_DONTNEED: u64 = 4;
+        if off % 4096 != 0 || off.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(EINVAL);
+        }
+        ret(raw(nr::MADVISE, [self.ptr as u64 + off as u64, len as u64, MADV_DONTNEED, 0, 0, 0])).map(|_| ())
     }
 
     /// The address of the mapping (another process may map the same
@@ -300,9 +337,11 @@ impl Mapping {
 
     /// The memory as words.
     pub fn words(&self) -> &[AtomicU64] {
-        // SAFETY: the kernel mapped `len` bytes rw- at `ptr` (page-aligned,
+        // SAFETY: the kernel mapped `len` readable bytes at `ptr` (page-aligned,
         // so 8-byte aligned); they stay mapped until `drop` unmaps them, and
-        // `AtomicU64` tolerates the concurrent writes of the kernel/device.
+        // `AtomicU64` tolerates the concurrent writes of the kernel, devices
+        // and other processes. A read-only mapping is only ever loaded from
+        // (`write` refuses it; atomic loads of read-only memory are allowed).
         unsafe { std::slice::from_raw_parts(self.ptr, self.len / 8) }
     }
 
@@ -374,7 +413,7 @@ impl Mapping {
             let _ = raw(nr::MUNMAP, [va, len64, 0, 0, 0, 0]);
             return Err(EINVAL);
         }
-        Ok(Self { ptr: va as *mut AtomicU64, len })
+        Ok(Self { ptr: va as *mut AtomicU64, len, writable: true })
     }
 
     /// Copy `out.len()` bytes from byte offset `off` (8-byte aligned);
@@ -394,7 +433,11 @@ impl Mapping {
     /// Store `data` at byte offset `off` (both 8-byte multiples); `false`
     /// if the range is not inside the mapping.
     pub fn write(&self, off: usize, data: &[u8]) -> bool {
-        if off % 8 != 0 || data.len() % 8 != 0 || off.checked_add(data.len()).is_none_or(|end| end > self.len) {
+        if !self.writable
+            || off % 8 != 0
+            || data.len() % 8 != 0
+            || off.checked_add(data.len()).is_none_or(|end| end > self.len)
+        {
             return false;
         }
         let words = self.words();

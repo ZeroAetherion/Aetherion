@@ -3941,3 +3941,6 @@ mod statfs;
 
 #[path = "tests_procself.rs"]
 mod procself;
+
+#[path = "tests_privmap.rs"]
+mod privmap;

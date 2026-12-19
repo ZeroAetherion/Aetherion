@@ -898,7 +898,12 @@ impl<S: UserSpace> Linux<S> {
             // Resizes in place, or moves the pages with MREMAP_MAYMOVE /
             // MREMAP_FIXED (`Mm::mremap`).
             nr::MREMAP => {
-                let at = self.mm(tid)?.mremap(a[0], a[1], a[2], a[3], a[4])?;
+                let mm = self.mm(tid)?;
+                let at = mm.mremap(a[0], a[1], a[2], a[3], a[4])?;
+                if mm.has_cow() {
+                    // A grown private view shows the object's next pages.
+                    self.cow_sync_tid(tid, None);
+                }
                 if at != a[0] {
                     self.stats.mremap_moves += 1;
                 }
@@ -1539,8 +1544,12 @@ impl<S: UserSpace> Linux<S> {
         let mm = self.mm(tid)?;
         if matches!(advice, DONTNEED | DONTNEED_LOCKED) {
             mm.dont_need(addr, end);
+            if mm.has_cow() {
+                // Pages of a private file mapping show the file again.
+                self.cow_sync_tid(tid, None);
+            }
         }
-        if mm.fully_mapped(addr, end) { Ok(Ret::Val(0)) } else { Err(ENOMEM) }
+        if self.mm(tid)?.fully_mapped(addr, end) { Ok(Ret::Val(0)) } else { Err(ENOMEM) }
     }
 
     /// `mincore`: one byte per page, bit 0 set for a resident page.
@@ -1638,17 +1647,44 @@ impl<S: UserSpace> Linux<S> {
         let f = self.file(pid, fd)?;
         let Obj::Vol { cap, obj, dir: false, .. } = f.obj else { return Err(ENODEV) };
         // MAP_SHARED of a volume file: its shared cache (made on first use;
-        // read and written back through jobs). A private mapping of a
-        // cached file copies the cache.
-        if shared || self.file_cache(obj).is_some() {
+        // read and written back through jobs).
+        if shared {
             if prot.contains(Prot::EXEC) {
                 return Err(EACCES);
             }
             let c = self.cache_for(host, file)?;
             return self.shm_mmap(host, tid, c, addr, len, prot, shared, fixed, off);
         }
+        // PUI-50: a private mapping that is not executable shows the same
+        // cache's pages until the process writes one (copy on write), as a
+        // Linux private mapping shares the page cache: later writes to the
+        // file show in it. A file too large for a cache is copied below.
+        if !prot.contains(Prot::EXEC) {
+            match self.cache_for(host, file) {
+                Ok(c) => {
+                    if noreplace
+                        && !fixed
+                        && addr
+                            .checked_add(crate::mm::page_up(len))
+                            .is_some_and(|e| self.mm(tid).is_ok_and(|m| m.occupied(addr, e)))
+                    {
+                        return Err(EEXIST);
+                    }
+                    return self.shm_mmap(host, tid, c, addr, len, prot, false, fixed || noreplace, off);
+                }
+                Err(ENOMEM) => {}
+                Err(e) => return Err(e),
+            }
+        }
         if prot.is_wx() && !self.mm(tid)?.wx() {
             return Err(EACCES);
+        }
+        // Executable: a copy (shared memory is never executable), of the
+        // cache when it holds bytes the volume does not have yet.
+        if let Some(c) = self.file_cache(obj)
+            && self.shm_changed(c)
+        {
+            return self.shm_copy_private(tid, c, addr, len, prot, fixed, noreplace, off);
         }
         // Read-only: pieces of the file, each page filled on demand from the
         // personality's own handle (the descriptor may close first).
@@ -1874,6 +1910,9 @@ impl<S: UserSpace> Linux<S> {
                 // A copy of sealed memory stays sealed.
                 let id = self.install_mm(m);
                 self.mms.get_mut(&id).expect("installed").sealed = sealed;
+                // Its private views show what the objects hold now (one may
+                // have changed while the fork copied the parent).
+                self.cow_sync_slot(id, None);
                 id
             }
             None => {

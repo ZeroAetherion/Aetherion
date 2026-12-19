@@ -1378,6 +1378,10 @@ const COMPAT_EXPECT: &[&str] = &[
     "nt-test: procself: lstat /proc/self, /proc/self/exe and /proc/self/cwd are symbolic links, stat follows them; realpath(/proc/self/exe) = /bin/nt-test, realpath(/proc/self/cwd) = the working directory; started by bare name through PATH it finds itself the same way",
     "selftest: procself run 3: nt-test procself exit 0",
     "selftest: procself third run left every count as the second: zero leaks",
+    "nt-test: privmap: privprobe 6/6 seen (named and unlinked files; PROT_READ and PROT_READ|PROT_WRITE MAP_PRIVATE views in another process, by fork or SCM_RIGHTS; changed through MAP_SHARED and by pwrite); a written page is the process's own (MAP_SHARED, pread and the volume unchanged) while the rest follows the file, MADV_DONTNEED gives it back; PROT_READ -> PROT_READ|PROT_WRITE still copies on write; ftruncate growth shows; a fork child keeps the parent's copy and shares the rest",
+    "selftest: privmap run 3: nt-test privmap exit 0, ",
+    " private views over shared pages, no shared memory or unlinked file left",
+    "selftest: privmap third run left every count as the second: zero leaks",
     "selftest: compat OK",
     BOOT_COMPLETE,
 ];

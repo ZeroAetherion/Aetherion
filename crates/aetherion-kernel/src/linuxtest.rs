@@ -745,6 +745,44 @@ fn three_runs(what: &str, args: &[&str], rights: Rights) {
     kprintln!("selftest: {what} third run left every count as the second: zero leaks");
 }
 
+/// Private file mappings from Ring 3 (PUI-50): `nt-test privmap` three
+/// times. `privprobe`'s six cases (a named or unlinked file, a `PROT_READ`
+/// or `PROT_READ | PROT_WRITE` `MAP_PRIVATE` view in a forked or
+/// `SCM_RIGHTS`-fed client, changed through `MAP_SHARED` or by `pwrite`),
+/// copy on write, `mprotect` to writable, growth and `fork`. Each run makes
+/// at least 9 private views over a shared object and leaves no shared
+/// memory, socket, backing or orphan behind; run 3 must leave every count
+/// as run 2 did.
+#[cfg_attr(not(feature = "selftest-compat"), allow(dead_code))]
+fn private_mappings() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let before = linux::snapshot().expect("personality").stats.cow_maps;
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "privmap"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test privmap");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test privmap run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: privmap residue");
+        assert_eq!((snap.shm, snap.sockets, snap.backings), ((0, 0), (0, 0), 0), "selftest: privmap left memory");
+        let orphans = crate::storage::orphans();
+        assert_eq!(orphans, 0, "selftest: privmap run {run}: {orphans} unlinked files still on the volume");
+        let views = snap.stats.cow_maps - before;
+        assert!(views >= 9, "selftest: privmap run {run}: {views} private views over shared pages");
+        kprintln!(
+            "selftest: privmap run {run}: nt-test privmap exit 0, {views} private views over shared pages, no shared memory or unlinked file left"
+        );
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: privmap resources leaked between runs");
+    kprintln!("selftest: privmap third run left every count as the second: zero leaks");
+}
+
 /// The `compat` self-test (PUI-41..43): what Wine's pure WoW64 needs.
 #[cfg_attr(not(feature = "selftest-compat"), allow(dead_code))]
 pub fn compat() {
@@ -793,6 +831,9 @@ pub fn compat() {
     // PUI-49: /proc/self, exe and cwd are links; realpath(/proc/self/exe)
     // is the program, also for a bare-name PATH launch (Wine's).
     three_runs("procself", &["nt-test", "procself"], Rights::READ);
+    // PUI-50: private file mappings follow the file until they write a page
+    // (Wine's __wine_session view).
+    private_mappings();
     kprintln!("selftest: compat OK");
 }
 

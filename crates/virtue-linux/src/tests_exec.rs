@@ -289,7 +289,9 @@ fn unlink_and_rename_over_keep_what_is_mapped() {
     }
     let map = w.call(pid, nr::MMAP, &[0, 3 * PAGE, 1, 2, fd as u64, 0]);
     assert!(map > 0);
-    assert_eq!(w.l.mm(pid).unwrap().unfilled_pages(), 3);
+    // PUI-50: a private mapping shows the file's cache pages (copy on write).
+    assert_eq!(w.l.mm(pid).unwrap().cow_pages(), 3);
+    assert_eq!(w.l.mm(pid).unwrap().unfilled_pages(), 0);
     let p = w.cstr(pid, "/tmp/data");
     assert_eq!(w.call(pid, nr::UNLINK, &[p]), 0);
     assert_eq!(w.l.mm(pid).unwrap().unfilled_pages(), 0);
