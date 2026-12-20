@@ -9,12 +9,16 @@
 //!   page or the MSI doorbell window;
 //! * [`DmaSpace`] couples a frame [`Domain`] with an allocator, so a driver
 //!   gets DMA pages by IOVA and never names a physical address;
-//! * [`describe`] turns VT-d fault reasons / AMD-Vi event codes into text.
+//! * [`describe`] turns VT-d fault reasons / AMD-Vi event codes into text;
+//! * [`ir`] models how a VT-d unit judges an interrupt request (formats,
+//!   remapping entries, source-ID validation), for fault text and tests.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+
+pub mod ir;
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -116,6 +120,13 @@ pub fn describe(kind: Kind, reason: u8) -> &'static str {
             0xb => "reserved bit in context entry",
             0xc => "reserved bit in page table entry",
             0xd => "translation type blocked",
+            ir::reason::REQUEST_RESERVED => "interrupt request: reserved field set",
+            ir::reason::INDEX_BEYOND_TABLE => "interrupt request: index beyond the remapping table",
+            ir::reason::NOT_PRESENT => "interrupt request: no remapping entry",
+            ir::reason::TABLE_INVALID => "interrupt request: remapping table unreadable",
+            ir::reason::ENTRY_RESERVED => "interrupt request: malformed remapping entry",
+            ir::reason::COMPATIBILITY_BLOCKED => "interrupt request: compatibility format blocked",
+            ir::reason::SOURCE_ID => "interrupt request: source ID refused",
             _ => "unknown VT-d fault",
         },
         Kind::AmdVi => match reason {
@@ -364,6 +375,7 @@ mod tests {
             ecap: 0,
             enforcing,
             interrupt_remap: false,
+            remap_x2apic: false,
             queued_invalidation: false,
             error: (!enforcing).then_some(IommuError::Timeout),
         }
@@ -387,6 +399,9 @@ mod tests {
     fn fault_text() {
         assert_eq!(describe(Kind::IntelVtd, 1), "root entry not present");
         assert_eq!(describe(Kind::IntelVtd, 2), "context entry not present");
+        assert_eq!(describe(Kind::IntelVtd, 0x22), "interrupt request: no remapping entry");
+        assert_eq!(describe(Kind::IntelVtd, 0x26), "interrupt request: source ID refused");
+        assert_eq!(describe(Kind::IntelVtd, 0x27), "unknown VT-d fault");
         assert_eq!(describe(Kind::AmdVi, 2), "I/O page fault");
         assert_eq!(describe(Kind::AmdVi, 0xf), "unknown AMD-Vi event");
     }

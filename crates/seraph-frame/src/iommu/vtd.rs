@@ -8,11 +8,23 @@
 //! once everything before it completed; nothing returns before that. A unit
 //! without QI keeps register-based invalidation (CCMD / IOTLB registers), which
 //! is not allowed while QI is on.
+//!
+//! **Interrupt remapping** (ECAP.IR, firmware's DMAR flag and QI: see
+//! [`Unit::enable`]): one table of [`intr::ENTRIES`] entries per unit, all
+//! not present, so a remappable-format interrupt request is blocked unless
+//! the frame wrote its entry; compatibility-format requests are blocked
+//! outright (GCMD.CFI stays clear). An entry belongs to one MSI or MSI-X
+//! entry of one device and is valid only for requests carrying that device's
+//! source ID (SVT 01, all 16 bits): a device can raise the vectors the frame
+//! gave *it*, on the CPUs the frame chose, with fixed delivery, and nothing
+//! else. Entry changes are followed by an interrupt-entry-cache invalidation
+//! and its wait before the caller programs the device.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use super::{Fault, IommuError, alloc_zeroed, flush_lines};
+use super::intr;
+use super::{Fault, IommuError, IrqSource, alloc_zeroed, flush_lines};
 use crate::addr::PageSize;
 use crate::mem::PhysFrame;
 use crate::mmio::{MmioRegion, Owner};
@@ -28,6 +40,7 @@ const FSTS: u64 = 0x34;
 const IQH: u64 = 0x80;
 const IQT: u64 = 0x88;
 const IQA: u64 = 0x90;
+const IRTA: u64 = 0xb8;
 
 /// FSTS: invalidation queue error, invalidation completion error,
 /// invalidation time-out error (all RW1C).
@@ -36,6 +49,9 @@ const ICE: u32 = 1 << 5;
 const ITE: u32 = 1 << 6;
 /// ECAP.QI; CAP.DWD / CAP.DRD (IOTLB invalidation may drain writes / reads).
 const ECAP_QI: u64 = 1 << 1;
+/// ECAP.IR (interrupt remapping) / ECAP.EIM (32-bit x2APIC destinations).
+const ECAP_IR: u64 = 1 << 3;
+const ECAP_EIM: u64 = 1 << 4;
 const CAP_DWD: u64 = 1 << 54;
 const CAP_DRD: u64 = 1 << 55;
 /// One page of 16-byte descriptors (IQA.QS = 0, IQA.DW = 0: 128-bit).
@@ -47,7 +63,11 @@ const RTPS: u32 = 1 << 30;
 const WBFS: u32 = 1 << 27;
 /// GCMD.QIE / GSTS.QIES (same bit).
 const QIES: u32 = 1 << 26;
+/// GCMD.IRE / GSTS.IRES (same bit).
 const IRES: u32 = 1 << 25;
+/// GCMD.SIRTP / GSTS.IRTPS (same bit; one-shot like SRTP).
+const IRTPS: u32 = 1 << 24;
+/// GCMD.CFI / GSTS.CFIS: compatibility-format interrupts pass. Never set.
 const CFIS: u32 = 1 << 23;
 /// GSTS bits that mirror persistent GCMD enables.
 const PERSISTENT: u32 = TES | QIES | IRES | CFIS;
@@ -99,6 +119,44 @@ struct Queue {
     waits: u64,
 }
 
+/// One live (or retired) entry of the remapping table.
+struct IrEntry {
+    /// The device (its BDF) the entry belongs to.
+    owner: u16,
+    source: IrqSource,
+    /// Cleared, but its invalidation failed: the unit may still hold a cached
+    /// copy, so the index is never handed out again.
+    stale: bool,
+}
+
+/// The unit's interrupt remapping table.
+struct Remap {
+    table: PhysFrame,
+    /// IRTA.EIME: destinations are 32-bit x2APIC IDs.
+    eim: bool,
+    /// Entries by index (everything else in the table is zero).
+    entries: BTreeMap<u16, IrEntry>,
+    invalidations: u64,
+}
+
+impl Remap {
+    fn index_of(&self, owner: u16, source: IrqSource) -> Option<u16> {
+        self.entries.iter().find(|(_, e)| !e.stale && e.owner == owner && e.source == source).map(|(&i, _)| i)
+    }
+
+    /// The lowest index nothing holds.
+    fn free_index(&self) -> Option<u16> {
+        let mut next = 0u16;
+        for &i in self.entries.keys() {
+            if i != next {
+                break;
+            }
+            next = next.checked_add(1)?;
+        }
+        Some(next)
+    }
+}
+
 pub(super) struct Unit {
     regs: MmioRegion,
     version: u32,
@@ -111,10 +169,18 @@ pub(super) struct Unit {
     fro: u64,
     nfr: u64,
     queue: Option<Queue>,
+    remap: Option<Remap>,
 }
 
 impl Unit {
-    pub(super) fn enable(base: u64) -> Result<Self, IommuError> {
+    /// Bring the unit up in default deny. With `remap_interrupts` (firmware's
+    /// DMAR says the platform supports it), a unit that has ECAP.IR and
+    /// queued invalidation remaps interrupts too: every request is blocked
+    /// until [`set_irte`](Self::set_irte) writes its entry. `x2apic` (the
+    /// local APICs run in x2APIC mode) selects 32-bit destinations where the
+    /// unit has ECAP.EIM. Without ECAP.IR nothing about interrupts changes
+    /// (MSIs pass untranslated, as before).
+    pub(super) fn enable(base: u64, remap_interrupts: bool, x2apic: bool) -> Result<Self, IommuError> {
         let regs = MmioRegion::claim(base, REG_BYTES, Owner::Iommu).map_err(IommuError::Mmio)?;
         let version = regs.read32(VER).unwrap_or(0);
         let cap = regs.read64(CAP).unwrap_or(0);
@@ -141,9 +207,11 @@ impl Unit {
             fro,
             nfr,
             queue: None,
+            remap: None,
         };
-        // Firmware may have left translation / queued invalidation on: turn
-        // both off (its queue is not ours; QI goes off only once it is idle).
+        // Firmware may have left translation, interrupt remapping or queued
+        // invalidation on: turn them off (its tables and queue are not ours;
+        // QI goes off last, and only once it is idle).
         if unit.gsts() & QIES != 0
             && !wait(|| {
                 let (h, t) = (unit.regs.read64(IQH), unit.regs.read64(IQT));
@@ -152,7 +220,7 @@ impl Unit {
         {
             return Err(IommuError::Timeout);
         }
-        for bit in [TES, QIES] {
+        for bit in [TES, IRES, CFIS, QIES] {
             if unit.gsts() & bit != 0 {
                 unit.command(0, bit);
                 if !wait(|| unit.gsts() & bit == 0) {
@@ -173,6 +241,9 @@ impl Unit {
             return Err(IommuError::Timeout);
         }
         unit.invalidate_all()?;
+        if remap_interrupts && ecap & ECAP_IR != 0 && unit.queue.is_some() {
+            unit.enable_remapping(x2apic && ecap & ECAP_EIM != 0)?;
+        }
         let mut stale = Vec::new();
         unit.drain(0, 0, &mut stale);
         unit.command(TES, 0);
@@ -292,6 +363,144 @@ impl Unit {
         }
         if let Some(q) = self.queue.as_mut() {
             q.waits += 1;
+        }
+        Ok(())
+    }
+
+    /// Point IRTA at a fresh table of not-present entries, latch it (SIRTP),
+    /// drop whatever the interrupt entry cache holds, and set IRE. On a
+    /// failure the unit may hold the table's address: its frame is never
+    /// released (dropped, it stays owned).
+    fn enable_remapping(&mut self, eim: bool) -> Result<(), IommuError> {
+        let table = alloc_zeroed(PageSize::Size2M)?;
+        if self.flush {
+            flush_lines(&table, 0, u64::from(intr::ENTRIES) * intr::ENTRY_BYTES);
+        }
+        self.regs.write64(IRTA, intr::irta(table.start(), eim));
+        self.command(IRTPS, 0);
+        if !wait(|| self.gsts() & IRTPS != 0) {
+            return Err(IommuError::Timeout);
+        }
+        self.submit(&[intr::desc_iec_global()])?;
+        self.command(IRES, 0);
+        if !wait(|| self.gsts() & IRES != 0) {
+            return Err(IommuError::Timeout);
+        }
+        // Compatibility-format requests stay blocked: CFI was cleared with
+        // the firmware's other enables and `command` never sets it.
+        if self.gsts() & CFIS != 0 {
+            return Err(IommuError::Unsupported("compatibility-format interrupts cannot be blocked"));
+        }
+        self.remap = Some(Remap { table, eim, entries: BTreeMap::new(), invalidations: 0 });
+        Ok(())
+    }
+
+    /// Interrupts are remapped (IRE on).
+    pub(super) fn remaps_interrupts(&self) -> bool {
+        self.remap.is_some()
+    }
+
+    /// Remapping destinations are 32-bit x2APIC IDs (IRTA.EIME).
+    pub(super) fn remap_x2apic(&self) -> bool {
+        self.remap.as_ref().is_some_and(|r| r.eim)
+    }
+
+    /// (devices holding live entries, live entries, entry invalidations).
+    pub(super) fn ir_counts(&self) -> (usize, usize, u64) {
+        let Some(r) = &self.remap else { return (0, 0, 0) };
+        let mut owners: Vec<u16> = r.entries.values().filter(|e| !e.stale).map(|e| e.owner).collect();
+        let live = owners.len();
+        owners.sort_unstable();
+        owners.dedup();
+        (owners.len(), live, r.invalidations)
+    }
+
+    /// Indices of `owner`'s live entries, ascending.
+    pub(super) fn ir_indices_of(&self, owner: u16) -> Vec<u16> {
+        self.remap.as_ref().map_or(Vec::new(), |r| {
+            r.entries.iter().filter(|(_, e)| !e.stale && e.owner == owner).map(|(&i, _)| i).collect()
+        })
+    }
+
+    /// Write entry `index`: not present first, then the high quadword (the
+    /// source ID check), then the low one, so the entry is never present
+    /// with another entry's (or no) source validation.
+    fn write_irte(&self, index: u16, entry: [u64; 2]) {
+        let Some(r) = &self.remap else { return };
+        let off = u64::from(index) * intr::ENTRY_BYTES;
+        r.table.write_u64(off, 0);
+        if self.flush {
+            flush_lines(&r.table, off, 8);
+        }
+        r.table.write_u64(off + 8, entry[1]);
+        r.table.write_u64(off, entry[0]);
+        if self.flush {
+            flush_lines(&r.table, off, intr::ENTRY_BYTES);
+        }
+    }
+
+    /// Drop the unit's cached copy of entry `index`, completed on return.
+    fn invalidate_irte(&mut self, index: u16) -> Result<(), IommuError> {
+        self.submit(&[intr::desc_iec_index(index)])?;
+        if let Some(r) = self.remap.as_mut() {
+            r.invalidations += 1;
+        }
+        Ok(())
+    }
+
+    /// Give `source` of device `owner` an entry delivering `vector` to the
+    /// CPU with APIC ID `apic_id`, valid only for requests whose source ID is
+    /// `sid`, and return its index. The entry is live and no older copy
+    /// cached when this returns. A source that has an entry keeps its index.
+    pub(super) fn set_irte(
+        &mut self,
+        owner: u16,
+        sid: u16,
+        source: IrqSource,
+        apic_id: u32,
+        vector: u8,
+    ) -> Result<u16, IommuError> {
+        let Some(r) = self.remap.as_mut() else { return Err(IommuError::Unsupported("interrupt remapping")) };
+        let entry = intr::irte(apic_id, vector, sid, r.eim)
+            .ok_or(IommuError::Unsupported("APIC ID above 255 (no ECAP.EIM)"))?;
+        let index = match r.index_of(owner, source) {
+            Some(i) => i,
+            None => {
+                let i = r.free_index().ok_or(IommuError::BadIrqIndex)?;
+                r.entries.insert(i, IrEntry { owner, source, stale: false });
+                i
+            }
+        };
+        self.write_irte(index, entry);
+        if let Err(e) = self.invalidate_irte(index) {
+            // Not usable, and never handed out again.
+            self.retire(index);
+            return Err(e);
+        }
+        Ok(index)
+    }
+
+    /// Clear `index` in the table and keep it reserved.
+    fn retire(&mut self, index: u16) {
+        self.write_irte(index, [0, 0]);
+        if let Some(e) = self.remap.as_mut().and_then(|r| r.entries.get_mut(&index)) {
+            e.stale = true;
+        }
+    }
+
+    /// Take `source`'s entry away: not present, invalidated, and only then
+    /// free for another source. A failed invalidation keeps the index
+    /// reserved for good.
+    pub(super) fn clear_irte(&mut self, owner: u16, source: IrqSource) -> Result<(), IommuError> {
+        let Some(index) = self.remap.as_ref().and_then(|r| r.index_of(owner, source)) else { return Ok(()) };
+        self.retire(index);
+        self.invalidate_irte(index)?;
+        if let Some(r) = self.remap.as_mut() {
+            r.entries.remove(&index);
+            if r.entries.is_empty() {
+                // An emptied map keeps its root node: give the heap block back.
+                r.entries = BTreeMap::new();
+            }
         }
         Ok(())
     }

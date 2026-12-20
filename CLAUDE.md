@@ -275,7 +275,35 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   and the request fails (`InvalidationFailed`: callers keep, never release, the frames). Only a
   unit without QI uses the CCMD / IOTLB registers (never both). The boot line says `queued` or
   `register invalidation`; `iommu::queued_invalidations()` counts completed waits.
-  **Interrupt remapping (AMD-Vi; VT-d is v4.2, on top of QI):** on when the unit's IVRS IVHD lists an I/O APIC
+  **Interrupt remapping (VT-d, `frame::iommu::vtd` + `intr`, on top of QI):** on when the DMAR sets
+  its INTR_REMAP flag and the unit has ECAP.IR *and* queued invalidation; a unit without ECAP.IR
+  keeps the old behaviour (MSIs untranslated; boot line `interrupt remapping off (no ECAP.IR)`),
+  never a panic. Bring-up order: firmware's TE / IRE / CFI / QIE off, QI on, root table, then one
+  2 MiB frame holding the table (`intr::ENTRIES` = 65 536 zeroed 128-bit IRTEs: every entry **not
+  present**), `IRTA_REG` (S = 15, EIME only when the unit has ECAP.EIM and the CPUs run x2APIC),
+  `GCMD.SIRTP` until `GSTS.IRTPS`, a global IEC invalidation + wait through the queue, `GCMD.IRE`
+  until `GSTS.IRES`, then TE. **`GCMD.CFI` is never set** (enabling fails if `GSTS.CFIS` stays on),
+  so hardware blocks every compatibility-format request (a plain MSI, a forged NMI / INIT / ExtINT
+  write) and a remappable-format one unless the frame wrote the entry it names. An IRTE
+  (`intr::irte`, the only encoder) is always: present, fixed delivery, physical, edge, remapped
+  format, one allocated vector, one online CPU (32-bit x2APIC ID with EIME, else an 8-bit ID; a
+  larger one is refused), **SVT 01 / SQ 00 with the device's requester ID** (its DMA alias where
+  firmware lists one; the DMAR lists none), so no device can use another's entry. One entry per MSI /
+  MSI-X entry of a device, lowest free index (`remap_indices`); the message is
+  `intr::msi_message(index)` (`0xFEE00000 | index << 5 | format (bit 4) | SHV (bit 3) | index
+  bit 15 at bit 2`, data 0), composed only *after* the entry was written (not present -> high
+  quadword -> low quadword, so it is never present with another source ID) and its index-selective
+  IEC invalidation + wait completed. `disable_msi` / `mask_msix` clear the entry (low quadword
+  first), invalidate, and only then free the index; a failed invalidation retires the index for
+  good. A device behind several remapping VT-d units is refused. A failed table bring-up fails the
+  unit (not enforcing: no bus mastering behind it); the table frame is then kept, never released.
+  No I/O APIC or HPET entry exists: every I/O APIC pin stays masked, and an unmasked one would be
+  a blocked compatibility-format request. Never add an IRTE with another delivery mode, SVT 00, or
+  a way for safe code to choose an index for a device's own message (`pci::selftest_foreign_msi`,
+  `selftest` builds only, names an entry the device does *not* own and exists to prove it is
+  refused). `iommu::remap_stats()` counts devices with entries, entries and invalidations for both
+  families (0 entries between self-test runs).
+  **Interrupt remapping (AMD-Vi):** on when the unit's IVRS IVHD lists an I/O APIC
   (special entry 0x48, variety 1: Linux's test; QEMU emits one only with `intremap=on`, and a
   DTE with IV set on a QEMU unit without it blocks every MSI). Then every DTE's interrupt
   quadword starts as **abort** (IV, IntCtl 00; INIT/EINT/NMI/LINT0/LINT1 pass bits clear), so a
@@ -747,7 +775,8 @@ crates/seraph-frame     unsafe TCB: Limine requests (+ the boot medium's GPT GUI
                         GDT/TSS/IST + GS (smp, AP entry, cross-CPU calls, TLB shootdown), IDT + entry stubs, trap/IRQ dispatch, local APIC
                         (x2APIC or the xAPIC MMIO fallback: timer, IPIs), I/O APIC masking, PM timer,
                         ACPI table walker (+ the DSDT), MMIO claims (+ the frame-internal xAPIC page claim),
-                        PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d + queued invalidation, AMD-Vi, IVRS DMA aliases, AMD-Vi interrupt remapping), guard-paged
+                        PCI ECAM + MSI/MSI-X/BAR mapping + ASPM off, IOMMU engine (VT-d + queued invalidation, AMD-Vi, IVRS DMA aliases, AMD-Vi and VT-d
+                        interrupt remapping; iommu/intr.rs = the VT-d IRTE / remappable MSI / IRTA / IEC descriptor encodings), guard-paged
                         stacks, frame ownership (mem), 4/5-level paging, heap arena + GlobalAlloc,
                         context switch (task), Ring 3 entry/exit + SYSCALL/SYSRET (user), shared
                         memory (shm), machine power (power: reset register / 0xCF9 / 8042 / triple
@@ -777,7 +806,11 @@ crates/seraph-hal       safe device services: framebuffer console + font (intege
                         shared clamp: HID stamps and mesh frame timestamps), `poll_timed` (sources that
                         queue input report each event's arrival TSC: USB), SimulatedHid:
                         the deterministic keyboard/mouse/controller player under QEMU) (host-tested)
-crates/power-iommu      safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text
+crates/power-iommu      safe DMA-firewall policy: firewall state, IOVA allocator, DmaSpace, fault text; ir.rs = a
+                        model of how a VT-d unit judges an interrupt request (compatibility / remappable
+                        format, handle + subhandle, IRTE fields, SVT / SQ source validation, CFI, fault
+                        reasons 0x20..0x26): fault text, self-test expectations, and host tests that run
+                        every encoding the frame produces through it (host-tested)
 crates/cherub-mm        safe memory policy: memory-map validation, lock-free bitmap frame allocator
                         (4K/2M/1G aligned, FrameSource), kernel heap policy (slabs + page runs)
 crates/cherub-cap       safe object capabilities: generation-tagged CapIds, attenuating derivation,
@@ -1243,7 +1276,10 @@ cargo xtask disk [PATH]        # build user/linux-test + user/nt-test + user/mus
                                # (the host's musl libc.so; /lib/libc.musl-x86_64.so.1 a symbolic link to it),
                                # /etc/rc, /etc/motd, /etc/hosts, /tmp, /var)
 cargo xtask test               # host unit tests (descriptors, paging, heap, caps, agents, rings, bus, ACPI,
-                               # topology, PCI, IOMMU discovery/policy, NVMe driver, VirtIO-GPU + KMS,
+                               # topology, PCI, IOMMU discovery/policy, VT-d interrupt remapping (IRTE + remappable
+                               # MSI + IRTA + IEC descriptor encodings; the unit model: source-ID / SVT / SQ
+                               # validation, another device's entry refused, forged delivery modes, compatibility
+                               # format blocked, malformed entries), NVMe driver, VirtIO-GPU + KMS,
                                # AetherionFS incl. rename + modes, Linux ABI incl. chmod/chown, DRM ioctls + page flip/vblank, dynamic
                                # PIE + interpreter, demand-paged programs + file mappings (small programs prefilled at exec
                                # with no fill job, 2 MiB vs 2 MiB + 1 byte, an 80 MiB program,
@@ -1329,8 +1365,18 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
                                # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
-                               # TLB shootdowns 3 runs with zero leaks, no ICR timeouts), iommu (intel-iommu + edu;
-                               # VT-d must run on queued invalidation, waits completed in the run),
+                               # TLB shootdowns 3 runs with zero leaks, no ICR timeouts), iommu (intel-iommu
+                               # intremap=on + edu; VT-d must run on queued invalidation, waits completed in the
+                               # run; MSI / MSI-X through remapping entries), iommu-noir (intel-iommu intremap=off:
+                               # the same DMA firewall on a unit without ECAP.IR, MSIs untranslated),
+                               # irq-remap (intel-iommu intremap=on + edu with a 64-bit DMA mask: 5 forged
+                               # remappable-format requests DMA'd into the MSI window (data = fixed, lowest
+                               # priority, NMI, INIT, ExtINT) blocked and logged as "no remapping entry", no CPU
+                               # interrupted; a compatibility-format probe reported (QEMU passes it, see
+                               # Conventions); edu's MSI = the remappable message of entry 0, delivered on three
+                               # CPUs, a forged entry blocked, the entry gone with MSI; edu's real MSI naming
+                               # e1000e's live entry blocked by the source-ID check and logged against edu, a free
+                               # entry blocked; e1000e MSI-X remapped; 3 runs, zero entries and frames left),
                                # iommu-amd (amd-iommu,dma-remap=on + edu), irq-remap-amd (amd-iommu
                                # intremap=on + edu with a 64-bit DMA mask: 5 forged MSIs (fixed, lowest
                                # priority, NMI, INIT, ExtINT) DMA'd to 0xfee0x000 aborted, no CPU
@@ -1640,6 +1686,17 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   remapping is per DTE (no control-register enable), unchecked against IntTabLen, logs nothing for
   a blocked interrupt, and attributes a DMA write into the MSI window to the I/O APIC's requester
   ID (00:14.0), not the device's. `edu` clamps DMA addresses to its `dma_mask` (28 bits by default).
+  intel-iommu offers ECAP.IR only with `intremap=on` (the split irqchip again; every Intel self-test
+  but `iommu-noir` uses it, so the drivers run on remapped MSI / MSI-X) and ECAP.EIM under KVM only.
+  **QEMU 10.2's VT-d passes compatibility-format interrupt requests through with remapping on**
+  (`vtd_interrupt_remap_msi`: "This is compatible mode"; hardware blocks them while CFI is clear,
+  fault 0x25) and gives a device's DMA write into the MSI window **no source ID** (`pci_dma_write`
+  has unspecified attributes, so the IRTE's SID check is skipped; a real MSI carries the requester
+  ID). So `irq-remap` forges remappable-format requests (never a compatibility-format NMI / INIT:
+  QEMU would deliver them), proves the source-ID check with edu's real MSI
+  (`pci::selftest_foreign_msi`), and only reports its one compatibility-format probe. It records
+  interrupt faults in the primary fault log (index in fault information bits 63:48, source 0xffff
+  for a DMA-forged request) and has one fault recording register: drain between requests.
   amd-iommu also reports every IO_PAGE_FAULT address as 0 (its event encoder masks bits
   64..127 away): attribute AMD faults by source and time, not address. QEMU's virtio-gpu,
   like its NVMe, answers OK when the IOMMU blocked a backing (the failed translation is

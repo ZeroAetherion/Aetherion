@@ -177,7 +177,8 @@ Aetherion is a research-grade kernel. Please read this list before building on i
   VirtIO-Net and the Realtek RTL8125 for networking, NVMe only for storage, the NPU is simulated. USB reads HID keyboards and mice on root ports and behind USB 2.0
   hubs; USB3 hubs are listed only (devices on their USB2 half work), and there is no USB mass
   storage yet. QEMU's hub is full speed only, so the high-speed hub paths are host-tested only.
-  No interrupt remapping yet (MSIs pass through untranslated).
+  Interrupts are remapped on AMD-Vi and Intel VT-d units that offer it (MSI / MSI-X only: no I/O APIC
+  pin is used); on a unit that does not, MSIs pass through untranslated.
 - **Network:** a UDP streaming mesh, not a general TCP/IP stack. Mesh lanes serve kernel clients
   and Ring 3 (`/dev/aetherion-net`), one receiving stream per NIC, and sessions without a
   pre-shared key are encrypted but not authenticated (an active man-in-the-middle is possible).

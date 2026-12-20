@@ -18,19 +18,20 @@
 //! * **BARs** are sized by the frame and mapped as claimed [`MmioRegion`]s;
 //!   the MSI-X table and PBA are holes in them. I/O-port BARs are refused.
 //!
-//!   Behind an AMD-Vi unit that remaps interrupts, the message is a remapped
-//!   one (address `0xFEE00000`, data = the device's remapping-table index)
-//!   and the frame writes the table entry first
-//!   ([`crate::iommu`]); disabling MSI or masking an MSI-X entry invalidates
-//!   it again.
+//!   Behind a unit that remaps interrupts, the message is a remapped one
+//!   (AMD-Vi: address `0xFEE00000`, data = the device's remapping-table
+//!   index; VT-d: the remappable-format address naming the entry, data 0)
+//!   and the frame writes the table entry first ([`crate::iommu`]);
+//!   disabling MSI or masking an MSI-X entry invalidates it again.
 //!
-//! With interrupt remapping (AMD-Vi), a bus master cannot forge an MSI: a
-//! write into the MSI window is an interrupt request checked against its own
-//! remapping table, and every device without one is aborted. Without it
-//! (VT-d, or a unit firmware gives no I/O APIC), a device that *is* allowed
-//! to master can still forge an MSI write on its own; drivers are trusted not
-//! to program such DMA targets (and IOVA ranges never include the MSI
-//! window).
+//! With interrupt remapping, a bus master cannot forge an MSI: a write into
+//! the MSI window is an interrupt request judged by the remapping entry it
+//! names (AMD-Vi: in the device's own table, absent by default; VT-d: an
+//! entry valid only for the source ID it was written for), never by its own
+//! contents. Without it (a VT-d unit without ECAP.IR, an AMD-Vi unit
+//! firmware gives no I/O APIC), a device that *is* allowed to master can
+//! still forge an MSI write on its own; drivers are trusted not to program
+//! such DMA targets (and IOVA ranges never include the MSI window).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -416,11 +417,12 @@ fn message(addr: PciAddress, source: IrqSource, cpu: usize, vector: u8) -> Resul
         return Err(PciError::BadVector);
     }
     let info = crate::smp::cpu_info(cpu).filter(|c| c.online).ok_or(PciError::BadCpu)?;
-    if info.apic_id > 0xff {
-        return Err(PciError::BadCpu); // 8-bit destinations only (no x2APIC remapping)
-    }
+    // A remapping entry names the destination (32 bits on a VT-d unit with
+    // x2APIC destinations; a unit with 8-bit ones refuses a larger ID).
     match crate::iommu::remap_irq(addr, source, info.apic_id, vector).map_err(PciError::Remap)? {
         Some(remapped) => Ok(remapped),
+        // A plain message has 8 destination bits.
+        None if info.apic_id > 0xff => Err(PciError::BadCpu),
         // Physical destination, fixed delivery, edge triggered.
         None => Ok((MSI_ADDRESS_BASE | (u64::from(info.apic_id) << 12), u32::from(vector))),
     }
@@ -432,6 +434,29 @@ pub fn enable_msi(addr: PciAddress, cpu: usize, vector: u8) -> Result<(), PciErr
     present(addr)?;
     let cap = find_capability(addr, CAP_MSI).ok_or(PciError::NoCapability)?;
     let (address, data) = message(addr, IrqSource::Msi, cpu, vector)?;
+    program_msi(addr, cap, address, data)
+}
+
+/// Self-tests only: make the device's MSI the remappable-format message
+/// naming entry `index` of its VT-d unit's remapping table, an entry the
+/// device was **not** given (it may be free, or another device's). The unit
+/// must block it: the entry is not present, or its source-ID check names
+/// another device. Refused unless a VT-d unit remaps the device's
+/// interrupts, so the message can only ever name a remapping entry, which
+/// means an allocated vector on an online CPU at worst. Undone by
+/// [`disable_msi`].
+#[cfg(feature = "selftest")]
+pub fn selftest_foreign_msi(addr: PciAddress, index: u16) -> Result<(), PciError> {
+    present(addr)?;
+    let cap = find_capability(addr, CAP_MSI).ok_or(PciError::NoCapability)?;
+    let (address, data) =
+        crate::iommu::foreign_message(addr, index).ok_or(PciError::Remap(crate::iommu::IommuError::NotCovered))?;
+    program_msi(addr, cap, address, data)
+}
+
+/// Write `address` / `data` into the MSI capability at `cap` and enable it
+/// with one vector, INTx off.
+fn program_msi(addr: PciAddress, cap: u16, address: u64, data: u32) -> Result<(), PciError> {
     let head = read32(addr, cap).ok_or(PciError::NoEcam)?;
     let control = (head >> 16) as u16;
     let is64 = control & (1 << 7) != 0;

@@ -818,10 +818,10 @@ fn qemu_command(opts: &Opts, media: &Media<'_>) -> Result<Command> {
     if opts.headless {
         cmd.args(["-display", "none"]);
     }
-    // QEMU's AMD IOMMU remaps interrupts only with the split irqchip under
-    // KVM (`intremap=on` is refused with the in-kernel one; `auto` turns it
-    // off there): every AMD self-test runs with remapping, as the target
-    // board does, so its drivers' MSI / MSI-X go through IRTEs.
+    // QEMU's IOMMUs remap interrupts only with the split irqchip under KVM
+    // (`intremap=on` is refused with the in-kernel one; `auto` turns it off
+    // there): every AMD and Intel self-test runs with remapping, as real
+    // boards do, so its drivers' MSI / MSI-X go through IRTEs.
     if opts.qemu_extra.iter().any(|a| a.to_string_lossy().contains("intremap=on")) {
         cmd.args(["-machine", "kernel-irqchip=split"]);
     }
@@ -851,7 +851,7 @@ fn run(opts: &Opts) -> Result {
         let kv = out_dir().join("kv.img");
         let file = fs::File::create(&kv).map_err(|e| format!("{}: {e}", kv.display()))?;
         file.set_len(16 << 20).map_err(|e| e.to_string())?;
-        cmd.args(["-device", "intel-iommu"]).args(nvme_args(&img, Some(&lane), Some(&kv)));
+        cmd.args(["-device", "intel-iommu,intremap=on"]).args(nvme_args(&img, Some(&lane), Some(&kv)));
     }
     println!("xtask: booting (close the QEMU window or press Ctrl-C to stop)");
     let st = cmd.status().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
@@ -1083,6 +1083,42 @@ const IRQ_REMAP_EXPECT: &[&str] = &[
     "selftest: irq remap: IOMMU event log: ",
     "selftest: irq-remap OK",
     "  iommu       AMD-Vi default-deny on 1 unit(s), interrupts remapped",
+    BOOT_COMPLETE,
+];
+
+/// VT-d interrupt remapping (`irq-remap`). QEMU 10.2 passes
+/// compatibility-format requests through with remapping on and gives a DMA
+/// write into the MSI window no source ID, so the forged requests are
+/// remappable-format ones and the source-ID check is exercised with edu's
+/// real MSI; the compatibility-format probe line is informational.
+const IRQ_REMAP_VTD_EXPECT: &[&str] = &[
+    "default-deny on 1 unit(s)",
+    "queued invalidation, interrupt remapping on (",
+    "source-ID verified; every other request blocked)",
+    "selftest: irq remap: VT-d interrupt remapping on 1 unit(s), 65536 entries",
+    "DMA-wrote 5 forged remappable requests to 0xfee00018",
+    "all blocked (interrupt request: no remapping entry), no CPU interrupted",
+    "selftest: irq remap: compatibility-format probe",
+    "edu MSI = remappable message (address 0xfee00018, data 0: entry 0)",
+    "; a forged entry 1 blocked",
+    "0 entries left, 0 frames leaked",
+    "'s entry 0: blocked (interrupt request: source ID refused), logged against 0000:00:",
+    "e1000e MSI-X entry 0 remapped and delivered; masked -> entry gone",
+    " blocked interrupt request(s) logged, ",
+    "selftest: irq-remap OK",
+    "  iommu       Intel VT-d default-deny on 1 unit(s), interrupts remapped",
+    BOOT_COMPLETE,
+];
+
+/// A VT-d unit without ECAP.IR (`iommu-noir`): the DMA firewall as before,
+/// MSIs untranslated.
+const IOMMU_NOIR_EXPECT: &[&str] = &[
+    "default-deny on 1 unit(s)",
+    "queued invalidation, interrupt remapping off (no ECAP.IR)",
+    "default deny: edu DMA write to RAM",
+    "edu MSI vector",
+    "e1000e 0000:00:02.0 MSI-X entry 0",
+    "selftest: iommu OK",
     BOOT_COMPLETE,
 ];
 
@@ -2478,7 +2514,7 @@ const SELFTESTS: &[SelfTest] = &[
         memory: "512M",
         no_la57: false,
         smp: "4",
-        qemu: &["-device", "intel-iommu", "-device", "edu"],
+        qemu: &["-device", "intel-iommu,intremap=on", "-device", "edu"],
         exit: EXIT_FINISHED,
         expect: IOMMU_EXPECT,
         disk_mib: 0,
@@ -2503,6 +2539,53 @@ const SELFTESTS: &[SelfTest] = &[
         qemu: &["-device", "amd-iommu,dma-remap=on,intremap=on", "-device", "edu"],
         exit: EXIT_FINISHED,
         expect: IOMMU_EXPECT,
+        disk_mib: 0,
+        linux: false,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+        usb: false,
+        no_x2apic: false,
+        hid_input: false,
+        ramroot: false,
+        decoy_stick: false,
+        logs: false,
+    },
+    // The fallback: a VT-d unit that does not offer interrupt remapping.
+    SelfTest {
+        name: "iommu-noir",
+        feature: "iommu",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu: &["-device", "intel-iommu,intremap=off", "-device", "edu"],
+        exit: EXIT_FINISHED,
+        expect: IOMMU_NOIR_EXPECT,
+        disk_mib: 0,
+        linux: false,
+        reboot_expect: &[],
+        screenshot: false,
+        lane_mib: 0,
+        kv_mib: 0,
+        usb: false,
+        no_x2apic: false,
+        hid_input: false,
+        ramroot: false,
+        decoy_stick: false,
+        logs: false,
+    },
+    // VT-d interrupt remapping: edu with a 64-bit DMA mask, so it can write
+    // into the MSI window.
+    SelfTest {
+        name: "irq-remap",
+        feature: "irq-remap",
+        memory: "512M",
+        no_la57: false,
+        smp: "4",
+        qemu: &["-device", "intel-iommu,intremap=on", "-device", "edu,dma_mask=0xffffffffffffffff"],
+        exit: EXIT_FINISHED,
+        expect: IRQ_REMAP_VTD_EXPECT,
         disk_mib: 0,
         linux: false,
         reboot_expect: &[],
@@ -2541,40 +2624,40 @@ const SELFTESTS: &[SelfTest] = &[
         decoy_stick: false,
         logs: false,
     },
-    nvme_case("nvme", &["-device", "intel-iommu"]),
+    nvme_case("nvme", &["-device", "intel-iommu,intremap=on"]),
     nvme_case("nvme-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
     smp_case("ring", "ring", false, RING_EXPECT),
     smp_case("bus", "bus", false, BUS_EXPECT),
     smp_case("user", "user", false, USER_EXPECT),
     smp_case("user-4level", "user", true, USER_EXPECT),
-    linux_case("linux", &["-device", "intel-iommu"], false),
+    linux_case("linux", &["-device", "intel-iommu,intremap=on"], false),
     linux_case("linux-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"], false),
-    linux_case("linux-4level", &["-device", "intel-iommu"], true),
-    compat_case("compat", &["-device", "intel-iommu"]),
+    linux_case("linux-4level", &["-device", "intel-iommu,intremap=on"], true),
+    compat_case("compat", &["-device", "intel-iommu,intremap=on"]),
     compat_case("compat-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
-    ramroot_case("ramroot", &["-device", "intel-iommu"], true),
+    ramroot_case("ramroot", &["-device", "intel-iommu,intremap=on"], true),
     ramroot_case("ramroot-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"], false),
-    gpu_case("gpu", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
+    gpu_case("gpu", &["-device", "intel-iommu,intremap=on", "-device", GPU_DEVICE]),
     gpu_case("gpu-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on", "-device", GPU_DEVICE]),
-    win_case("win", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
+    win_case("win", &["-device", "intel-iommu,intremap=on", "-device", GPU_DEVICE]),
     win_case("win-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on", "-device", GPU_DEVICE]),
-    kv_case("kv", &["-device", "intel-iommu", "-device", GPU_DEVICE]),
+    kv_case("kv", &["-device", "intel-iommu,intremap=on", "-device", GPU_DEVICE]),
     kv_case("kv-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on", "-device", GPU_DEVICE]),
-    attest_case("attest", &["-device", "intel-iommu"]),
+    attest_case("attest", &["-device", "intel-iommu,intremap=on"]),
     attest_case("attest-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
-    ext_case("ext", &["-device", "intel-iommu"]),
+    ext_case("ext", &["-device", "intel-iommu,intremap=on"]),
     ext_case("ext-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
-    snap_case("snap", &["-device", "intel-iommu"]),
+    snap_case("snap", &["-device", "intel-iommu,intremap=on"]),
     snap_case("snap-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
-    adapt_case("adapt", &["-device", "intel-iommu"]),
+    adapt_case("adapt", &["-device", "intel-iommu,intremap=on"]),
     adapt_case("adapt-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
-    hv_case("hv", &["-device", "intel-iommu", "-device", "edu"]),
+    hv_case("hv", &["-device", "intel-iommu,intremap=on", "-device", "edu"]),
     hv_case("hv-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on", "-device", "edu"]),
     mesh_case(
         "mesh",
         &[
             "-device",
-            "intel-iommu",
+            "intel-iommu,intremap=on",
             "-netdev",
             "hubport,id=n0,hubid=0",
             "-device",
@@ -2585,15 +2668,15 @@ const SELFTESTS: &[SelfTest] = &[
             "virtio-net-pci,netdev=n1,mac=52:54:00:4d:00:02,iommu_platform=on,disable-legacy=on",
         ],
     ),
-    xhci_case("xhci", &["-device", "intel-iommu"]),
+    xhci_case("xhci", &["-device", "intel-iommu,intremap=on"]),
     xhci_case("xhci-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
-    hub_case("hub", &["-device", "intel-iommu"]),
+    hub_case("hub", &["-device", "intel-iommu,intremap=on"]),
     hub_case("hub-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
-    desktop_case("desktop", &["-device", "intel-iommu"]),
+    desktop_case("desktop", &["-device", "intel-iommu,intremap=on"]),
     desktop_case("desktop-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
     // `reboot(2)` resets the VM; QEMU runs with -no-reboot, so it exits 0.
     SelfTest {
-        qemu: &["-device", "intel-iommu"],
+        qemu: &["-device", "intel-iommu,intremap=on"],
         disk_mib: LINUX_DISK_MIB,
         linux: true,
         ..case("reboot", 0, REBOOT_EXPECT)
@@ -2602,7 +2685,7 @@ const SELFTESTS: &[SelfTest] = &[
         "netraw",
         &[
             "-device",
-            "intel-iommu",
+            "intel-iommu,intremap=on",
             "-netdev",
             "user,id=n0,guestfwd=tcp:10.0.2.100:7-cmd:cat",
             "-device",

@@ -230,11 +230,16 @@ fn fault_lines() {
             ((f.source >> 3) & 0x1f) as u8,
             (f.source & 7) as u8,
         );
+        // A VT-d interrupt request names a remapping entry, not an address.
+        let what = if kind == iommu::Kind::IntelVtd && power_iommu::ir::is_interrupt_reason(f.reason) {
+            alloc::format!("entry {}", power_iommu::ir::fault_index(f.address))
+        } else {
+            alloc::format!("{} {:#x}", if f.write { "write" } else { "read" }, f.address)
+        };
         kprintln!(
-            "              {} {} {:#x}: {}{}",
+            "              {} {}: {}{}",
             src.map_or_else(|| alloc::format!("{:#06x}", f.source), |a| alloc::format!("{}", a)),
-            if f.write { "write" } else { "read" },
-            f.address,
+            what,
             power_iommu::describe(kind, f.reason),
             if ivmd(f) { " \x1b[91mIVMD-covered\x1b[0m" } else { "" }
         );
@@ -244,7 +249,7 @@ fn fault_lines() {
     }
 }
 
-/// `, interrupts remapped` when an IOMMU remaps MSIs (AMD-Vi).
+/// `, interrupts remapped` when an IOMMU remaps MSIs (AMD-Vi, VT-d).
 fn remap_note() -> &'static str {
     if seraph_frame::iommu::remap_stats().units > 0 { ", interrupts remapped" } else { "" }
 }

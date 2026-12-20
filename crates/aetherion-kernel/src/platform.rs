@@ -382,12 +382,19 @@ pub fn init_iommu() {
                 Some(e) => alloc::format!(" ({:?})", e),
                 None if u.kind == seraph_frame::iommu::Kind::IntelVtd => {
                     alloc::format!(
-                        ", ver {}.{}, cap {:#x}, ecap {:#x}, {} invalidation",
+                        ", ver {}.{}, cap {:#x}, ecap {:#x}, {} invalidation, interrupt remapping {}",
                         (u.version >> 4) & 0xf,
                         u.version & 0xf,
                         u.cap,
                         u.ecap,
-                        if u.queued_invalidation { "queued" } else { "register" }
+                        if u.queued_invalidation { "queued" } else { "register" },
+                        match (u.interrupt_remap, u.remap_x2apic) {
+                            (true, true) => "on (x2APIC destinations, source-ID verified; every other request blocked)",
+                            (true, false) => "on (xAPIC destinations, source-ID verified; every other request blocked)",
+                            (false, _) if u.ecap & (1 << 3) == 0 => "off (no ECAP.IR)",
+                            (false, _) if !u.queued_invalidation => "off (no queued invalidation)",
+                            (false, _) => "off (the DMAR does not offer it)",
+                        }
                     )
                 }
                 None if u.interrupt_remap => alloc::format!(

@@ -1,8 +1,8 @@
 //! Platform self-tests: SMP bring-up, per-CPU tables, LAPIC (x2APIC or
 //! xAPIC MMIO) timer + IPIs,
 //! cross-CPU TLB shootdown, IRQ-safe locks, topology, and the IOMMU DMA
-//! firewall (features `selftest-smp` / `selftest-iommu`), and AMD-Vi
-//! interrupt remapping (`selftest-irq-remap`).
+//! firewall (features `selftest-smp` / `selftest-iommu`), and AMD-Vi /
+//! VT-d interrupt remapping (`selftest-irq-remap`).
 
 #![allow(dead_code, unused_imports)]
 
@@ -552,7 +552,7 @@ fn msix(nic: PciAddress, target: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// AMD-Vi interrupt remapping
+// Interrupt remapping (AMD-Vi, VT-d)
 // ---------------------------------------------------------------------------
 
 static VICTIM_HITS: AtomicU64 = AtomicU64::new(0);
@@ -602,6 +602,9 @@ fn msi_message(addr: PciAddress) -> (u64, u32) {
 /// judges it by the device's own entry (a forged index hits an empty IRTE)
 /// and logs it.
 pub fn irq_remap() {
+    if kind() == iommu::Kind::IntelVtd {
+        return irq_remap_vtd();
+    }
     let fw = platform::firewall();
     assert!(fw.is_enforcing(), "selftest: IOMMU not enforcing ({fw})");
     let st = iommu::remap_stats();
@@ -714,6 +717,232 @@ pub fn irq_remap() {
         "selftest: irq remap: IOMMU event log: {} record(s) for the aborted interrupts ({} since the test began)",
         logged,
         iommu::faults_seen() - faults0
+    );
+    kprintln!("selftest: irq-remap OK");
+}
+
+/// Interrupt-request faults logged since the last drain (VT-d posts the
+/// record just after the device finishes).
+fn irq_faults() -> Vec<Fault> {
+    let mut out = Vec::new();
+    wait_until(200, || {
+        out.extend(iommu::drain_faults().into_iter().filter(|f| power_iommu::ir::is_interrupt_reason(f.reason)));
+        !out.is_empty()
+    });
+    out
+}
+
+/// VT-d interrupt remapping. Every entry of the unit's table is not present
+/// by default and an entry admits only the source ID it was written for, so:
+///
+/// 1. five forged remappable-format requests DMA-written by edu, whose data
+///    words are a fixed, lowest-priority, NMI, INIT and ExtINT message, reach
+///    no CPU and are logged as "no remapping entry" (the data is only a
+///    subhandle: the entry, not the request, names vector and delivery mode);
+/// 2. edu's own MSI is the remappable-format message naming the entry the
+///    frame wrote, delivered to the CPU and vector the frame chose; disabling
+///    it takes the entry away; 3 runs leave no frame behind;
+/// 3. edu's real MSI pointed at the NIC's live entry (and at a free one) is
+///    blocked by the source-ID check and logged against edu;
+/// 4. the NIC's MSI-X entry is remapped and delivered.
+///
+/// A compatibility-format request (a plain MSI) is blocked by hardware while
+/// GCMD.CFI is clear, which the frame guarantees. QEMU 10.2 passes that
+/// format through with remapping on (`vtd_interrupt_remap_msi`: "This is
+/// compatible mode") and gives a DMA write into the MSI window no source ID,
+/// so the forged requests here use the remappable format, the source-ID
+/// check is exercised with edu's real MSI, and one compatibility-format
+/// probe only reports what the unit did.
+fn irq_remap_vtd() {
+    use power_iommu::ir::{self, Request, reason};
+    use seraph_frame::iommu::intr;
+
+    let fw = platform::firewall();
+    assert!(fw.is_enforcing(), "selftest: IOMMU not enforcing ({fw})");
+    let st = iommu::remap_stats();
+    assert!(st.units >= 1, "selftest: no unit remaps interrupts (intel-iommu needs intremap=on)");
+    assert_eq!((st.tables, st.entries), (0, 0), "selftest: remapping entries before any driver ran");
+    let units = iommu::units();
+    assert!(units.iter().all(|u| u.interrupt_remap && u.queued_invalidation), "selftest: a unit without remapping");
+    let x2apic = units.iter().all(|u| u.remap_x2apic);
+    kprintln!(
+        "selftest: irq remap: VT-d interrupt remapping on {} unit(s), {} entries, {} destinations, source-ID verified (SVT 01), every entry not present by default",
+        st.units,
+        intr::ENTRIES,
+        if x2apic { "x2APIC" } else { "xAPIC" }
+    );
+
+    let edu = find(platform::devices(), 0x1234, 0x11e8).expect("selftest: needs -device edu").addr;
+    let nic = find(platform::devices(), 0x8086, 0x10d3).expect("selftest: needs q35's e1000e").addr;
+    let bar = pci::map_bar(edu, 0).expect("selftest: map edu BAR0");
+    assert_eq!(bar.read32(0), Some(EDU_ID), "selftest: edu ID");
+    pci::set_bus_master(edu, true).expect("selftest: bus master behind an enforcing IOMMU");
+    let _ = iommu::drain_faults();
+    let faults0 = iommu::faults_seen();
+    let (_, qi0) = iommu::queued_invalidations();
+
+    let mut space = power_iommu::DmaSpace::new(0x10_0000, 1 << 32).expect("selftest: domain");
+    let page = space.alloc_page(frames(), false).expect("selftest: payload page");
+    space.attach(edu).expect("selftest: attach");
+    let target = smp::cpu_count() - 1;
+    let victim = irq::alloc_vector(on_victim).expect("selftest: victim vector");
+    let unhandled = irq::stats().unhandled;
+    let v = u32::from(victim);
+    let quiet = |what: &str| {
+        wait_until(50, || VICTIM_HITS.load(Ordering::Acquire) > 0);
+        assert_eq!(VICTIM_HITS.load(Ordering::Acquire), 0, "selftest: forged {what} request delivered");
+        assert_eq!(irq::stats().unhandled, unhandled, "selftest: forged {what} request raised a vector");
+    };
+
+    // 1. Forged remappable-format requests while no entry exists.
+    let (remappable, _) = intr::msi_message(0);
+    let forged: [(&str, u32); 5] = [
+        ("fixed", v),
+        ("lowest priority", DM_LOWEST | v),
+        ("NMI", DM_NMI),
+        ("INIT", DM_INIT),
+        ("ExtINT", DM_EXTINT | v),
+    ];
+    for (name, data) in forged {
+        let Some(Request::Remappable { index, .. }) = Request::decode(remappable, data) else {
+            panic!("selftest: {remappable:#x} is not a remappable-format address")
+        };
+        forge(&bar, &space, page, remappable, data);
+        quiet(name);
+        let logged = irq_faults();
+        assert!(
+            logged.iter().any(|f| f.reason == reason::NOT_PRESENT && u32::from(ir::fault_index(f.address)) == index),
+            "selftest: forged {name} request (index {index:#x}) not logged as blocked: {logged:?}"
+        );
+    }
+    kprintln!(
+        "selftest: irq remap: edu {} DMA-wrote 5 forged remappable requests to {:#x} (data: fixed + lowest priority to vector {:#x}, NMI, INIT, ExtINT): all blocked ({}), no CPU interrupted",
+        edu,
+        remappable,
+        victim,
+        power_iommu::describe(iommu::Kind::IntelVtd, reason::NOT_PRESENT)
+    );
+
+    // A plain (compatibility-format) MSI: fixed, to the victim vector. Blocked
+    // by hardware (CFI clear); reported, not asserted, because QEMU passes it.
+    let compat = ir::MSI_WINDOW | (u64::from(cpu_apic(target) & 0xff) << 12);
+    forge(&bar, &space, page, compat, v);
+    wait_until(50, || VICTIM_HITS.load(Ordering::Acquire) > 0);
+    let passed = VICTIM_HITS.swap(0, Ordering::AcqRel) > 0;
+    let logged = irq_faults();
+    kprintln!(
+        "selftest: irq remap: compatibility-format probe (fixed, vector {:#x}): {}",
+        victim,
+        if passed {
+            "passed by this unit (QEMU passes compatibility format with remapping on; hardware blocks it: CFI is clear)"
+        } else if logged.iter().any(|f| f.reason == reason::COMPATIBILITY_BLOCKED) {
+            "blocked and logged"
+        } else {
+            "blocked"
+        }
+    );
+
+    // 2. The device's own MSI, through the entry the frame wrote; 3 runs.
+    let before = usage();
+    let v_own = irq::alloc_vector(on_msi).expect("selftest: vector");
+    for run in 1..=3u64 {
+        let cpu = 1 + (run as usize) % (smp::cpu_count() - 1);
+        let hits = MSI_HITS.load(Ordering::Acquire);
+        pci::enable_msi(edu, cpu, v_own).expect("selftest: enable MSI");
+        let s = iommu::remap_stats();
+        assert_eq!((iommu::remap_entries(edu), s.tables, s.entries), (1, 1, 1), "selftest: edu has no remapping entry");
+        let index = iommu::remap_indices(edu)[0];
+        let (address, data) = msi_message(edu);
+        assert_eq!((address, data), intr::msi_message(index), "selftest: MSI not the remappable message of its entry");
+        assert_eq!(
+            Request::decode(address, data),
+            Some(Request::Remappable { handle: index, shv: true, index: u32::from(index), reserved: false })
+        );
+        assert!(bar.write32(0x60, 0x1));
+        let ok = wait_until(2000, || MSI_HITS.load(Ordering::Acquire) > hits);
+        assert!(ok, "selftest: remapped edu MSI never arrived (run {run})");
+        assert_eq!(MSI_CPU.load(Ordering::Relaxed), cpu, "selftest: remapped MSI landed on the wrong CPU");
+        bar.write32(0x64, 0x1);
+        if run == 1 {
+            // A forged request while edu has an entry: an index it never got.
+            let other = intr::msi_message(index + 1).0;
+            forge(&bar, &space, page, other, 0);
+            quiet("index");
+            assert!(irq_faults().iter().any(|f| f.reason == reason::NOT_PRESENT), "selftest: forged index not logged");
+            kprintln!(
+                "selftest: irq remap: edu MSI = remappable message (address {:#x}, data {}: entry {}) -> vector {:#x} on cpu{}; a forged entry {} blocked",
+                address,
+                data,
+                index,
+                v_own,
+                cpu,
+                index + 1
+            );
+        }
+        pci::disable_msi(edu).expect("selftest: disable MSI");
+        let s = iommu::remap_stats();
+        assert_eq!((iommu::remap_entries(edu), s.tables, s.entries), (0, 0, 0), "selftest: entry left after disable");
+    }
+    let after = usage();
+    assert_eq!(before.0, after.0, "selftest: remapping leaked frames");
+    assert!(irq::free_vector(v_own));
+    kprintln!(
+        "selftest: irq remap: 3 runs on cpu1..cpu{}: entry written + invalidated (IEC) before MSI enable, cleared + invalidated with it, {} entry invalidations, 0 entries left, 0 frames leaked",
+        smp::cpu_count() - 1,
+        iommu::remap_stats().invalidations
+    );
+
+    // 3. Source-ID validation: edu's real MSI (it carries edu's requester ID)
+    //    naming the NIC's live entry, then a free one.
+    let v_nic = irq::alloc_vector(on_msix).expect("selftest: vector");
+    pci::enable_msix(nic, 0, target, v_nic).expect("selftest: enable MSI-X");
+    let theirs = iommu::remap_indices(nic)[0];
+    let free = theirs + 0x100;
+    let (msix_hits, msi_hits) = (MSIX_HITS.load(Ordering::Acquire), MSI_HITS.load(Ordering::Acquire));
+    for (index, why) in [(theirs, reason::SOURCE_ID), (free, reason::NOT_PRESENT)] {
+        pci::selftest_foreign_msi(edu, index).expect("selftest: foreign MSI");
+        assert_eq!(iommu::remap_entries(edu), 0, "selftest: the foreign message gave edu an entry");
+        assert!(bar.write32(0x60, 0x1));
+        wait_until(50, || MSIX_HITS.load(Ordering::Acquire) > msix_hits);
+        bar.write32(0x64, 0x1);
+        assert_eq!(MSIX_HITS.load(Ordering::Acquire), msix_hits, "selftest: edu raised the NIC's vector");
+        assert_eq!(MSI_HITS.load(Ordering::Acquire), msi_hits, "selftest: spoofed MSI delivered");
+        assert_eq!(irq::stats().unhandled, unhandled, "selftest: spoofed MSI raised a vector");
+        let logged = irq_faults();
+        assert!(
+            logged.iter().any(|f| f.reason == why && f.source == edu.bdf() && ir::fault_index(f.address) == index),
+            "selftest: edu's MSI at entry {index} not refused as {why:#x} against edu: {logged:?}"
+        );
+        pci::disable_msi(edu).expect("selftest: disable MSI");
+    }
+    assert_eq!(iommu::remap_indices(nic), [theirs], "selftest: the NIC's entry changed");
+    pci::mask_msix(nic, 0).expect("selftest: mask MSI-X");
+    assert!(irq::free_vector(v_nic));
+    assert_eq!(iommu::remap_stats().entries, 0, "selftest: entries left");
+    kprintln!(
+        "selftest: irq remap: edu's MSI naming e1000e {}'s entry {}: blocked ({}), logged against {}; naming free entry {}: blocked",
+        nic,
+        theirs,
+        power_iommu::describe(iommu::Kind::IntelVtd, reason::SOURCE_ID),
+        edu,
+        free
+    );
+
+    // 4. MSI-X through its own entry.
+    msix(nic, target);
+    kprintln!("selftest: irq remap: e1000e MSI-X entry 0 remapped and delivered; masked -> entry gone");
+
+    assert_eq!(irq::stats().unhandled, unhandled, "selftest: stray vectors");
+    assert!(irq::free_vector(victim));
+    space.detach(edu).expect("selftest: detach");
+    space.free_page(frames(), page).expect("selftest: free page");
+    drop(space);
+    pci::set_bus_master(edu, false).expect("selftest: bus master off");
+    let _ = iommu::drain_faults();
+    kprintln!(
+        "selftest: irq remap: {} blocked interrupt request(s) logged, {} queued invalidation wait(s) completed in the run",
+        iommu::faults_seen() - faults0,
+        iommu::queued_invalidations().1 - qi0
     );
     kprintln!("selftest: irq-remap OK");
 }
