@@ -371,6 +371,30 @@ fn device_lines(cols: usize) {
             extra
         );
     }
+    for c in crate::audio::summaries() {
+        let names = |kinds: &[seraph_audio::hda::codec::Kind]| {
+            kinds.iter().map(|k| crate::audio::kind_name(*k)).collect::<Vec<_>>().join(", ")
+        };
+        let codecs: Vec<alloc::string::String> =
+            c.codecs.iter().map(|v| alloc::format!("{:04x}:{:04x}", v >> 16, v & 0xffff)).collect();
+        let mut line = alloc::format!(
+            "{} HDA ({}), codec {}: out {}; in {}",
+            c.addr,
+            c.mode,
+            if codecs.is_empty() { alloc::string::String::from("none") } else { codecs.join(" ") },
+            if c.outputs.is_empty() { alloc::string::String::from("none") } else { names(&c.outputs) },
+            if c.inputs.is_empty() { alloc::string::String::from("none") } else { names(&c.inputs) },
+        );
+        if c.streams > 0 {
+            line.push_str(&alloc::format!("; {} stream(s) open", c.streams));
+        }
+        // One line per controller, cut to the screen.
+        let room = cols.saturating_sub(14);
+        if line.len() > room {
+            line.truncate(room);
+        }
+        kprintln!("  audio       {}", line);
+    }
     let nics = net::summaries();
     if nics.is_empty() {
         kprintln!("  ethernet    no NIC attached");

@@ -104,6 +104,10 @@
 //! * `nt-test aslr`: four `execve`s of this static PIE each see another PIE
 //!   base, `mmap` base and stack; `ADDR_NO_RANDOMIZE` gives one layout;
 //!   `MAP_32BIT` (`aslr.rs`, safe; [`sys::personality`], [`sys::brk_now`]).
+//! * `nt-test audio [ro]`: `/dev/aetherion-audio`: endpoints listed, a
+//!   playback stream's status / control / ring mapped and the test signal's
+//!   Ring-3 voice played period by period, a capture stream, the refusals,
+//!   children without the capture right (`audio.rs`, safe).
 //! * `nt-test kmsg [ro]`: the kernel's record log through `/dev/kmsg` and
 //!   `syslog`, and their refusal without the kernel-log capability
 //!   (`kmsg.rs`, safe).
@@ -142,6 +146,7 @@ type R = Result<(), ()>;
 // After `check!`, which they use.
 mod abi;
 mod aslr;
+mod audio;
 #[cfg(feature = "big")]
 mod big;
 mod bigmem;
@@ -181,6 +186,7 @@ fn main() -> ExitCode {
         Some("scope") => scope::run(),
         Some("abi") => abi::run(args.get(2).and_then(|a| a.parse().ok())),
         Some("inet") => inet::run(),
+        Some("audio") => audio::run(args.get(2).is_some_and(|a| a == "ro")),
         Some("kmsg") => kmsg::run(args.get(2).is_some_and(|a| a == "ro")),
         Some("links") => links::run(),
         Some("landlock") => landlock::run(),
@@ -217,7 +223,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | nofile | statfs | procself | aslr | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | audio [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | nofile | statfs | procself | aslr | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

@@ -13,7 +13,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `ophanim-agent`, `dominion-ring`, `dominion-bus`, `seraph-nvme`, `seraph-gpu`, `cherub-fs`,
   `virtue-linux`, `seraph-console`, `dominion-npu`, `dominion-kv`, `cherub-crypto`, `ophanim-attest`,
   `power-ext`, `ophanim-snap`, `virtue-win32`, `virtue-adapt`, `seraph-hv`, `power-net-mesh`,
-  `seraph-usb`, `xtask`, and any new crate)
+  `seraph-usb`, `seraph-audio`, `xtask`, and any new crate)
   MUST have:
   - `#![forbid(unsafe_code)]` at the top of its `lib.rs`/`main.rs`, and
   - `[lints] workspace = true` in its `Cargo.toml` (workspace lints forbid `unsafe_code`).
@@ -573,6 +573,17 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   new top-level `kv` namespace serving the `kv.status` / `kv.evict` / `kv.restore` intents, the
   `KvManager` and the `kv-governor` thread; then the unified accelerator scheduler (simulated NPU
   + CPU int8 engine), its `accel` executor thread and `Object::Accel(1)` for `init`.
+- `audio::init` (before `linux::init`, so the personality's `Config` carries the capability):
+  every High Definition Audio controller (PCI class 04:03, up to 4, address order) attached behind
+  its own IOMMU domain (`seraph_audio::hw::attach`: the controller is put into reset *through its
+  registers* first, so whatever firmware left running issues no DMA; refused without an enforcing
+  IOMMU; fresh domain *before* bus mastering; its interrupt on MSI-X entry 0 or MSI on CPU 0, a
+  remapped message where the IOMMU remaps interrupts), `GCTL.CRST` reset, CORB / RIRB and the DMA
+  position buffer in one command page, every codec `STATESTS` reports walked into playback and
+  capture endpoints (one boot line per controller and per codec; a codec that cannot be used is
+  logged, never fatal). `init` holds the original `Object::Audio(1)`; thread `audio-keeper`. There
+  is no bus namespace and no agent: Ring 3 reaches it through `/dev/aetherion-audio`. Without a
+  controller nothing starts (`audio       no HDA controller`) and no capability is minted.
 - `linux::init` (after storage, if a volume is served) starts the Linux personality: agent
   `linux` (child of `init`) with a delegated READ|WRITE|EXECUTE|GRANT volume capability (EXECUTE:
   Ring-3 directory snapshots), WRITE|GRANT on the `app` namespace and EXECUTE|GRANT on
@@ -587,7 +598,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   files from `usb::log_files`; `init` keeps the original). It always gets EXECUTE|GRANT on
   `Object::InetProvider(1)` (`/dev/aetherion-inet`) and READ|GRANT on `Object::KernelLog(1)`
   (`/dev/kmsg`, `syslog`; `init` keeps both originals), and EXECUTE|GRANT on `Object::WxCompat(1)`
-  (capability kind 15, `prctl(PR_AETHERION_WX)`, PUI-42; `init` keeps the original). When `/data` is mounted it gets
+  (capability kind 15, `prctl(PR_AETHERION_WX)`, PUI-42; `init` keeps the original). When an HDA
+  controller is attached it gets READ|WRITE|EXECUTE|GRANT on `Object::Audio(1)`
+  (`/dev/aetherion-audio`, capability kind 17; `init` keeps the original). When `/data` is mounted it gets
   READ|WRITE|EXECUTE|GRANT on `Object::Volume(2)` (`Config::data`; `init` keeps the original). The mesh starts later, so `linux::attach_net` (right
   after `net::init`) delegates READ|WRITE|EXECUTE|GRANT on `init`'s `Object::Net` and
   READ|WRITE|GRANT on its `Object::NetPolicy` to it (`/dev/aetherion-net`, `Linux::set_net`) and
@@ -596,9 +609,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   from `platform::cpu_records`, the PCI functions with their subsystem IDs, the NVMe controller
   holding the volume from `storage::served_nvme`, `gpu::card`), taking `GPU` before `LINUX`.
   Processes get attenuated copies at spawn: Input READ; Power EXECUTE, Net READ|WRITE|EXECUTE,
-  NetPolicy READ|WRITE, Logs READ|WRITE, InetProvider EXECUTE, KernelLog READ, volume and `/data`
+  NetPolicy READ|WRITE, Logs READ|WRITE, InetProvider EXECUTE, KernelLog READ, Audio
+  READ|WRITE|EXECUTE, volume and `/data`
   (kind 14) READ|WRITE|EXECUTE and `app` WRITE only for
-  processes that may write the volume (Net READ, NetPolicy READ, Logs READ and `/data` READ otherwise); EXECUTE on the kernel intents for every
+  processes that may write the volume (Net READ, NetPolicy READ, Logs READ, Audio READ and `/data` READ otherwise); EXECUTE on the kernel intents for every
   process. A forked child gets at most its parent's rights masked by the parent's child scope
   (`PR_AETHERION_CAPS`, see the scopes bullet). Only the
   volume capability is required: a device capability that `init` has revoked is skipped, not
@@ -650,7 +664,8 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     address, cause), **`IVMD-covered`** ones first: an AMD-Vi fault whose device and address fall
     in an IVRS IVMD block (`Ivrs::ivmd_for`), the evidence an identity map would be needed.
   - One `usb` line per attached xHCI (its HID keyboards / mice, its hubs and the devices behind
-    them, its disks, a count of other devices) and
+    them, its disks, a count of other devices), one `audio` line per attached HDA controller
+    (interrupt mode, codec ids, its playback and capture endpoints, open streams) and
     one `ethernet` line per attached NIC (driver, chip, MAC, live link: up/down + speed); an
     RTL8125 adds the `bring-up:` facts and its rx/tx/bad/refused counters on a second line, cut
     to the screen width.
@@ -669,7 +684,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   real boot shows an `IVMD-covered` fault (a rule change, decided explicitly).
 - **Lock order** (kernel; also in `kernel/linux.rs`):
   - Sleeping mutexes (`ophanim_agent::sync::Mutex`: may block, held with interrupts on):
-    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`, `DATA`, `USB`. Never taken under any spinlock,
+    `KV`, `ACCEL`, `STORAGE`, `GPU`, `ATTEST`, `EXT`, `SNAP`, `ADAPT`, `HV`, `NET`, `DATA`, `USB`, `AUDIO`. Never taken under any spinlock,
     never from IRQ context, and never held together with `LINUX`. `ATTEST` is never held with any other sleeping
     mutex (the personality reaches it only from jobs and deferred work, `Host::attest`; signing runs
     under it with no spinlock held). `STORAGE` and `GPU` are never nested in each other.
@@ -703,7 +718,15 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
     registry); nothing takes `DATA` while holding `USB`; an unlock holds `DATA` across Argon2id
     with `USB` *not* held (taken only around the header reads and the mount). `net-keeper` takes `LINUX` (Ring-3 lane wake-ups) only with
     `NET` dropped; `net.rs`'s `USER_CLAIMS` spinlock is a leaf.
-  - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` before the registry, `BUS`, `RINGS` and
+    `AUDIO` (the HDA controllers and the stream table) is never held with another sleeping mutex:
+    `audio-keeper` services the controllers under it (buffer completions acknowledged, positions
+    published, revoked streams closed), **drops it**, and only then wakes the personality's
+    waiters (`linux::audio_wake`: `LINUX`, nothing else held). Personality jobs and deferred closes
+    take it with `LINUX` dropped; `audio::open` reads the paying agent (`linux::agent`, which takes
+    `LINUX`) *before* it locks `AUDIO`. Under it the registry is taken for short sections, and a
+    stream's `SharedMemory` handles are never dropped inside one (the frame rule). The controller's
+    interrupt handler only counts and wakes the thread; `audio.rs`'s `INIT_CAP` spinlock is a leaf.
+  - `KV` / `ACCEL` / `ATTEST` / `EXT` / `SNAP` / `ADAPT` / `HV` / `NET` / `AUDIO` before the registry, `BUS`, `RINGS` and
     `SCHED` spinlocks; `kv.rs`'s and `accel.rs`'s
     `WAITERS` spinlocks are leaves (a waiter registers itself, the owner drains the list after
     dropping its mutex, then wakes). `adapt.rs`'s `EVENTS` spinlock is a leaf (`with_linux`
@@ -737,7 +760,7 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   six Ring-0 ranks; `aetherion-kernel` unites them and is the only crate named after the project:
   1. **Seraphim** `seraph-*`: bare-metal silicon and hardware core (`seraph-frame`, the only
      crate allowed `unsafe`; `seraph-hal`, `seraph-console`, `seraph-hv`, `seraph-nvme`,
-     `seraph-gpu`, `seraph-usb`).
+     `seraph-gpu`, `seraph-usb`, `seraph-audio`).
   2. **Cherubim** `cherub-*`: memory gates, capabilities, crypto and filesystem truth
      (`cherub-mm`, `cherub-cap`, `cherub-crypto`, `cherub-fs`).
   3. **Thrones / Ophanim** `ophanim-*`: attestation, checkpoints and agent audit
@@ -752,11 +775,11 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   (rule 1) and is registered in `xtask` (check-unsafe list, `cargo xtask test`).
 - No Unix daemon terminology: no `daemon`, no `*d` service names. A kernel service thread is
   `<service>-keeper` with entry function `<service>_keeper` (`attest-keeper`, `ext-keeper`,
-  `snap-keeper`, `adapt-keeper`, `hv-keeper`, `net-keeper`, `usb-keeper`) or a role name
+  `snap-keeper`, `adapt-keeper`, `hv-keeper`, `net-keeper`, `usb-keeper`, `audio-keeper`) or a role name
   (`kv-governor`, `accel`). A Ring-3 network program is a "user-space network service".
 - Ring-3 interfaces of our own carry the project name: `/dev/aetherion-bus`, `/dev/aetherion-net`,
   `/dev/aetherion-attest`, `/dev/aetherion-logs`, `/dev/aetherion-inet`, `/dev/aetherion-data`,
-  `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
+  `/dev/aetherion-audio`, `PR_AETHERION_CAPS`, `docs/abi/aetherion-*.md`. Standard Linux
   interfaces (`/dev/dri`, `/dev/ntsync`, `/dev/input`, `/proc`, `/sys`, `/sbin/init`, syscall
   numbers) keep their Linux names.
 - Format identifiers follow the same names and are part of the on-disk / wire / crypto format:
@@ -836,8 +859,9 @@ crates/ophanim-agent    safe processes/threads/agents: budgets, hash-chained aud
                         Object::BlockLane, Object::KvPool (READ status/read, WRITE alloc/write/free,
                         EXECUTE evict/restore), Object::Accel (READ results, EXECUTE submit),
                         Object::ExtRuntime/ExtHost/Extension, Object::Snap/Checkpoint,
-                        Object::Hypervisor/Vm/PciDevice, Object::Net/NetPolicy/Stream and
-                        Object::WxCompat (the Ring-3 W^X opt-in, PUI-42);
+                        Object::Hypervisor/Vm/PciDevice, Object::Net/NetPolicy/Stream,
+                        Object::WxCompat (the Ring-3 W^X opt-in, PUI-42) and Object::Audio (READ query,
+                        WRITE playback, EXECUTE capture) / Object::AudioStream;
                         budgets: CPU slices, tokens, RAM, spawns, VramBytes, AccelMicros (Budget::new
                         leaves the last two at 0; Budget::with sets them); ntsync.rs: NT semaphores/
                         mutexes (owner, abandonment)/events with atomic wait-any/wait-all queues;
@@ -945,7 +969,9 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         bus.rs (/dev/aetherion-bus: record wire format, BusJob/BusHost = the kernel
                         side, BusState = descriptors, served intents, calls), caps.rs (PR_AETHERION_CAPS:
                         LIST/RESTRICT/child scopes), dirsnap.rs ('P' directory-snapshot ioctls),
-                        power.rs (reboot), datadev.rs (/dev/aetherion-data: status read, UNLOCK write
+                        power.rs (reboot), audio.rs (/dev/aetherion-audio: INFO / ENDPOINT / OPEN, stream
+                        descriptors: STREAM_INFO / START / STOP, the three shared mappings, period
+                        reads + poll, kind 17; tests_audio.rs), datadev.rs (/dev/aetherion-data: status read, UNLOCK write
                         as a job, `Passphrase` wiped on drop, kind-14 EXECUTE, `data_locked`), logs.rs
                         (/dev/aetherion-logs: the boot stick's record files,
                         in place only, Object::Logs-gated jobs), tests_data.rs (`/data`: routing,
@@ -1099,6 +1125,32 @@ crates/seraph-usb       safe USB stack (host-tested against sim.rs: a simulated 
                         write: `write_blocks` / `sync_cache` refuse anything outside one extent before a
                         command (`NotWritable`, counted); hw.rs = frame binding
                         (BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
+crates/seraph-audio     safe low-latency audio (host-tested against hda/sim.rs: a simulated HDA controller
+                        with QEMU's and specification behaviour, codecs with widget graphs, an IOMMU
+                        model): pcm.rs = the PCM ring shared with Ring 3 (formats, ring geometry, the
+                        seqlock status page, the control page, `Progress`: consumed playback frames
+                        zeroed before the pointer is published, periods, xruns; `Pointer`: a cyclic
+                        device position folded into a free-running byte count; `signal`: the
+                        self-tests' two voices); hda.rs = the controller driver generic over Regs /
+                        Dma / Platform / InterruptRouter (GCTL.CRST reset, CORB / RIRB synchronous
+                        verbs, STATESTS codec discovery, stream descriptors: SRST + format + BDL (one
+                        IOC entry per period) + RUN, status acknowledged as bytes, position from the
+                        DMA position buffer or LPIB, every wait clock-bounded, a wedged controller
+                        marked broken); hda/spec.rs = registers, verbs, parameters, stream format
+                        words; hda/codec.rs = the audio function group's widget graph -> playback /
+                        capture endpoints (routes through mixers and selectors, amplifiers at 0 dB,
+                        pin configuration defaults, jack presence, rates / sample sizes; bounded,
+                        cycles never followed); uac2.rs = USB Audio Class 2.0 descriptor parser (IAD,
+                        clock sources / selectors / multipliers, terminals, feature units, streaming
+                        alternate settings, Format Type I, isochronous data + feedback endpoints;
+                        strict: `BadDescriptor` with the reason) + class requests; uac2/stream.rs =
+                        the isochronous stream state machine over a `Transport` in seraph-usb's terms
+                        (clock validity / RANGE / CUR, SET_INTERFACE, a `Pacer` for nominal-rate or
+                        feedback-driven packet sizes, 24-bit packing, stalls fail the stream; a
+                        **foundation**: host-tested against a mock device, no xHCI isochronous rings
+                        behind it yet); service.rs = Object::Audio / AudioStream authority, budget
+                        charges, audit, the stream Table; hw.rs = frame binding (registers quiesced
+                        before bus mastering, BAR 0, IOMMU DmaSpace below 4 GiB, MSI-X entry 0 or MSI)
 crates/seraph-console   safe lock-free MPSC crash ring buffer + non-blocking drain pipe; kmsg.rs = RecordLog
                         (the drain-token holder cuts console output into records: seq, usec, level, text
                         without colour escapes; seqlock-style lock-free readers; oldest dropped first)
@@ -1130,7 +1182,9 @@ crates/aetherion-kernel safe kernel core: kmain, platform bring-up (+ wall clock
                         in collect/hook/settle rounds, lane setup, Ring-3 lanes + policy edits; selftests
                         meshtest.rs, nettest.rs), usb.rs (USB
                         sleeping mutex: xHCI attach, usb-keeper thread, HID_QUEUE for attest's UsbHid source,
-                        console echo / live key test; selftests usbtest.rs, hubtest.rs), linker.ld
+                        console echo / live key test; selftests usbtest.rs, hubtest.rs), audio.rs (AUDIO
+                        sleeping mutex: HDA attach, the stream table, audio-keeper thread, open / ctl /
+                        close for personality jobs; selftest audiotest.rs), linker.ld
 user/linux-test         static musl multi-call test program (init, sh, setsid, family, suite, cputime, drm, game, enclave, intruder,
                         desktop, hub, sysinfo, usb, logs, data, unlock, tools); not a workspace member; depends on Smithay's `drm` crate (safe DRM/KMS
                         bindings) for `lxtest drm` and `lxtest game MS` (DRM master, 3 full-screen buffers,
@@ -1209,7 +1263,11 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         inherited by fork and execve, 2048 descriptors past 1024, dup3 and
                         SCM_RIGHTS there, EMFILE at 1024 and 1500, MSG_CTRUNC into a full table,
                         every /proc/self/fd link (NT sync objects included) for readlink and stat
-                        (src/nofile.rs, safe; `sys::prlimit_nofile`, `sys::dup_to`); the `big`
+                        (src/nofile.rs, safe; `sys::prlimit_nofile`, `sys::dup_to`), `audio [ro]`:
+                        /dev/aetherion-audio (endpoints, a playback stream of the Ring-3 voice through
+                        the mapped ring with period reads, the mapping refusals, capture, children
+                        with and without kind 17's EXECUTE; `ro`: a reader opens no stream;
+                        src/audio.rs, safe); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1223,6 +1281,10 @@ xtask                   host build runner (std + workspace cherub-fs, cherub-cry
                         and salt from /dev/urandom); dynelf.rs = the hand-assembled /bin/pie + its interpreter; usb.rs builds raw GPT + FAT32 ESP images in pure Rust,
                         optionally with the `SOVLOGS` log partition (preallocated record files), and reads
                         its records back (`log_records`) (host-tested, including an independent FAT reader);
+                        audio.rs = the audio self-tests' QEMU devices (intel-hda, hda-output recorded to a
+                        WAV file, hda-duplex on a silent backend) and the recording check (every frame
+                        silence or one of the two voices; complete and in order when no underrun was
+                        reported) (host-tested);
                         frame_refs.rs = the seraph-frame reference allowlist + its unsafe-block scanner
                         (check-unsafe); stack.rs = stack-check (`-Z emit-stack-sizes` + `-Z build-std` build in
                         target/stack-check, own ELF parser for .stack_sizes / .symtab / GOT slots in
@@ -1361,7 +1423,18 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # patched images and malformed tables refused, `slide_ok`, the log scan;
                                # user ASLR: 200 execs' layouts (alignment, windows, no overlap, below
                                # TASK_SIZE_MAX, entropy), ADDR_NO_RANDOMIZE, MAP_32BIT, checkpoint restore /
-                               # fork at exact addresses)
+                               # fork at exact addresses;
+                               # audio: HDA CORB / RIRB framing and wraps, codec widget graphs (QEMU's codecs,
+                               # mixers, selectors, cycles, lying node counts), stream format words, BDL ring
+                               # math, positions (LPIB wrap, a stale LPIB on a reused descriptor, the position
+                               # buffer fallback), stream lifecycle, FIFO / descriptor errors, a wedged
+                               # controller, rogue stream DMA vs. the IOMMU model; the PCM ring (seqlock,
+                               # consumed frames zeroed, xruns); UAC2 descriptors (a DAC, a headset, clock
+                               # selectors, feedback endpoints) + malformed descriptors and fuzzing refused,
+                               # isochronous streams vs. a mock device (pacing, feedback, 24-bit packing,
+                               # stalls); /dev/aetherion-audio (ioctl layouts, mapping protections, period
+                               # reads + poll, kind 17 and child scopes, revocation -> HUP, checkpoint
+                               # refusal); the recording check)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
                                # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
@@ -1562,6 +1635,23 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # cannot send F23: its `f13` arrives as usage 0x6c = F17; the Copilot chord
                                # Meta + Shift + F23 is host-tested); rogue GET_DESCRIPTOR DMA to a kernel page and
                                # an unmapped IOVA blocked + logged; 3 attach/detach runs with zero leaks),
+                               # audio/audio-amd (Linux image under VT-d/AMD-Vi with remapped interrupts +
+                               # intel-hda with an hda-output codec recorded to <case>.wav and an hda-duplex
+                               # codec on a silent backend: controller reset, CORB/RIRB 256/256, both codecs'
+                               # graphs = line out, line out, line in; the kernel's voice (24576 frames, 3 laps
+                               # of a 4-period ring the device reads through a read-only mapping) played on
+                               # buffer-completion interrupts through the controller's own remapping entry,
+                               # stop leaves silence, restart on a ring boundary; capture overwrites a pattern
+                               # with silence; a playback and a capture stream whose BDLs name a kernel page
+                               # blocked + logged, page unchanged; READ opens nothing, no capture without
+                               # EXECUTE, busy / bad format / no endpoint, refusals audited, a deleted
+                               # capability closes its running stream; `nt-test audio` plays the Ring-3 voice
+                               # through /dev/aetherion-audio (period reads, mapping refusals, capture,
+                               # children with and without kind 17's EXECUTE), `nt-test audio ro` opens no
+                               # stream; 3 detach/attach runs, the third leaving every count as the second;
+                               # afterwards xtask reads the recording: every frame is silence or one of the two
+                               # voices (nothing of the firewall's page), and with no underrun reported both
+                               # voices are complete and in order in all three runs),
                                # hub/hub-amd (Linux image under VT-d/AMD-Vi + qemu-xhci with a usb-hub on root
                                # port 1 and usb-kbd + usb-mouse on its ports 1 and 2: the hub Configured with its
                                # status-change endpoint running and the Hub + port count given, the devices at
@@ -1701,6 +1791,19 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   64..127 away): attribute AMD faults by source and time, not address. QEMU's virtio-gpu,
   like its NVMe, answers OK when the IOMMU blocked a backing (the failed translation is
   bounce-buffered).
+  QEMU's `intel-hda` (GCAP 0x4401: 4 input then 4 output stream descriptors, so output stream ids
+  start at 4; 256-entry CORB / RIRB; MSI) holds the CORB back once `RINTCNT` responses are
+  unacknowledged, moves no data while a stream's buffer-completion status is unacknowledged, and
+  **keeps `LPIB` across a stream reset and a stop, clearing it only when RUN is set**
+  (`intel_hda_parse_bdl`): a start baseline read from the register credited a reused descriptor
+  most of a ring it never played (frames written over unplayed ones, no underrun reported; the
+  recording showed it). The driver therefore starts every stream at position 0 after its stream
+  reset and clears the position-buffer entry, never reading `LPIB` for the baseline. Its codecs
+  (`hda-output` 1af4:0012, `hda-duplex` 1af4:0022) are 16-bit only, pace transfers with a timer
+  against a 2048-frame buffer, and **drop what they still buffer when a stream stops**: a player
+  ends with a tail of silence and stops inside it. The `wav` audiodev needs
+  `out.frequency=48000,out.channels=2,out.format=s16` (it defaults to 44.1 kHz and would
+  resample); the `none` one captures silence in real time. A blocked stream DMA read plays zeros.
   With a NIC attached, OVMF tries a PXE boot before the CD unless the CD is boot entry 0 (under KVM
   its DHCP wait runs in real time): xtask attaches the ISO as `ide-cd,...,bootindex=0`.
   Under WSL2 KVM, QEMU 10.2 itself can wedge before the kernel starts with the mesh cases' two
@@ -2303,6 +2406,30 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `HUP`, writes `EIO`. A pair is freed when both sides are closed; a session leader's exit
   detaches its session's pty. `Linux::pty_residue()` must be 0 once every process is gone (the
   kernel desktop self-test checks it per run). Not checkpointable (`snap.rs` refuses pty fds).
+- **`/dev/aetherion-audio`** (`linux-abi/audio.rs`, misc 10:246; the complete Ring-3 ABI is
+  `docs/abi/aetherion-audio.md`, self-contained: keep it in step with every change): PCM streams of
+  the kernel's audio devices for a Ring-3 audio service. Gated by the process's `Object::Audio`
+  (capability kind 17, `caps::kind::AUDIO`): READ opens the device and answers `INFO` / `ENDPOINT`
+  (`ENODEV` without a capability: no controller), `OPEN` needs READ|WRITE for a playback endpoint
+  and READ|EXECUTE for a capture one, decided by the kernel service once it knows the endpoint's
+  direction. Kernel-started writers hold READ|WRITE|EXECUTE, readers READ; **capture is passed on
+  only by name**: a process's default child scope for kind 17 is READ|WRITE (`Scope::initial`), a
+  child captures only after `SET_CHILD_SCOPE(17, 7)`, and `SET_CHILD_SCOPE(0, ..)` leaves kind
+  17's EXECUTE bit alone (`Scope::set_all`). `OPEN` (one job: `HostJob::AudioOpen` ->
+  `audio::open`; at most 8 streams per process, `EMFILE`) returns a stream descriptor
+  (`Obj::AudioStream`, `O_CLOEXEC`): `STREAM_INFO`, `START` / `STOP` (jobs; idempotent), `read` =
+  one `u64` of periods completed since the last read (blocks; `EAGAIN`; `EIO` failed, `ENODEV`
+  closed), poll / epoll `IN` / `ERR` / `HUP` (a `Waitq`, woken by `audio-keeper` through
+  `Linux::audio_wake` when a stream's period count or state moved), and three `MAP_SHARED` device
+  mappings: the status page (offset 0, **r-- only**), the control page (1<<32, rw-) and the PCM
+  ring (2<<32, rw- for playback, **r-- only** for capture), never executable, never private,
+  never `mprotect`ed or `mremap`ed. The ring is the device's DMA buffer (no copy in the kernel);
+  the stream is minted in the *process's* agent as a child of its audio capability, its memory
+  charged to the personality's agent. The last close of the descriptor is `Deferred`
+  (`Close::Audio` -> `audio::close`: device stopped, ring out of the IOMMU domain, then the memory);
+  mappings that outlive it keep their pages (status `CLOSED`). Not checkpointable (the device node
+  or a stream: `EOPNOTSUPP`); whatever replaces a process's descriptors closes its streams.
+  `Linux::audio_residue()` must be 0 once every process is gone (the kernel snapshot's `audio`).
 - **`/dev/aetherion-logs`** (`linux-abi/logs.rs`; the complete Ring-3 ABI is
   `docs/abi/aetherion-logs.md`, self-contained: keep it in step with every change): the boot
   stick's `SOVLOGS` record files (`Linux::set_log_files`), each a fixed-size regular file (0644).
@@ -2570,7 +2697,7 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     freeze that does not complete in time thaws and answers `-EBUSY`.
   - Capture refuses what it cannot own: a sealed (enclave) address space (`-EPERM`; an enclave
     is never inspected), an address space shared with another process (vfork) and DRM / lane /
-    ntsync / attest descriptors (`-EOPNOTSUPP`). Held open file
+    ntsync / attest / audio descriptors (`-EOPNOTSUPP`). Held open file
     descriptions are reference-counted by the checkpoint (`checkpoint_holds()` is 0 when none
     exist). Pages are copied into kernel-only frames (never mapped into Ring 3) and charged to the
     creator's `MemoryBytes` budget (refunded on drop); file-backed pages not filled yet are read in
@@ -2702,6 +2829,47 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     `Object::Stream` derived from Net (READ status, WRITE close) and its lane's `Object::Ring`
     capability is the stream's child, so revoking Net closes every stream (`net-keeper` sweeps). Lane
     memory is charged to `MemoryBytes`.
+- **Audio (`seraph-audio` + `kernel/audio.rs`):**
+  - Controllers attach like NVMe with one step in front: the controller is put into reset through
+    its registers (`hda::quiesce`) *before* it may master the bus, so a CORB / RIRB or stream that
+    firmware left pointing at its own memory issues no DMA. Then IOMMU first, fresh domain, bus
+    mastering, the command page. The domain only ever holds the command page (CORB at 0, the DMA
+    position buffer at 1024, RIRB at 2048), one BDL page per open stream and the open streams' PCM
+    rings: **r-- for playback** (the device only reads it), rw- for capture; the status and
+    control pages are never in a device domain. The self-test checks the page count.
+  - Commands are synchronous (one verb, the RIRB write pointer polled, bounded by the clock); the
+    controller interrupt is never enabled for them, only per stream (`INTCTL` bit of a running
+    stream, IOC on every BDL entry = one interrupt per period). Stream status is acknowledged as
+    bytes (the descriptor's control, tag and status bytes are never written together). A command
+    or stream engine that does not answer in time marks the controller *broken* (nothing more is
+    sent); a codec that cannot be read is listed with its reason and not used.
+  - **Frame `n` lives at ring index `n % ring_frames`, always.** Every start follows a stream
+    reset, so the device begins at the first BDL entry and the driver's position baseline is 0
+    (never `LPIB`: see the QEMU quirk); a restart rounds the hardware pointer up to a whole ring;
+    `stop` zeroes a playback ring; consumed playback frames are zeroed *before* the new pointer is
+    published (a late application is played silence, never an old period). The cyclic position
+    is folded into a free-running count by modular difference only: the clock is never used to
+    guess laps, so a stalled device is never credited frames.
+  - The status page is written by the driver alone under a sequence lock; the control page (the
+    application's pointer) is only ever read to count xruns: whatever Ring 3 stores there, nothing
+    breaks. All three areas are `SharedMemory` exposed as `AtomicU64`s; a stream is closed in this
+    order: device stopped and its descriptor reset, the ring and BDL unmapped from the domain
+    (IOTLB invalidated), and only then the handles dropped (never inside a registry section).
+  - Authority: `Object::Audio` READ = query, READ|WRITE = open playback, READ|EXECUTE = open
+    capture; a stream is an `Object::AudioStream` derived from the opener's capability (so revoking
+    Audio closes every stream: `audio-keeper` sweeps, status `CLOSED`), its memory (ring, status,
+    control, BDL page) charged to `MemoryBytes` before anything is allocated and refunded at the
+    close. One stream per endpoint (`-EBUSY`). Audited `AudioOpened` / `AudioClosed` /
+    `AudioDenied`.
+  - 16-bit (2 bytes) and 20 / 24 / 32-bit (4 bytes, MSB-justified) PCM, 1..=8 channels; periods of
+    64..=65536 frames whose bytes are a multiple of 128, 2..=256 periods, a ring of at most 2 MiB.
+    Digital pins (S/PDIF, HDMI) are listed and cannot be opened. Amplifiers on a route are set to
+    0 dB and unmuted; there is no mixer or volume interface yet.
+  - **UAC2 is a foundation, not a device**: `seraph_audio::uac2` parses descriptors and runs the
+    isochronous stream state machine against a `Transport` trait, host-tested with a mock device.
+    `seraph-usb`'s xHCI driver has no isochronous transfer rings yet (`spec::ep_type::ISOCH_*` and
+    the endpoint-context parameters exist), so no USB audio device is attached or served; USB audio
+    functions stay "other devices" in the USB inventory.
 - **USB (`seraph-usb` + `kernel/usb.rs`):**
   - Controllers attach like NVMe (IOMMU first, fresh domain, then bus mastering, then rings); the
     domain holds only the DCBAA, scratchpads, rings, contexts and HID buffers (the self-test checks

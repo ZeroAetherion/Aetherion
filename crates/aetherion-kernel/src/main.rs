@@ -16,6 +16,9 @@ mod adapttest;
 mod attest;
 #[cfg(feature = "selftest-attest")]
 mod attesttest;
+mod audio;
+#[cfg(feature = "selftest-audio")]
+mod audiotest;
 #[cfg(feature = "selftest-usb")]
 mod bringuptest;
 mod console;
@@ -147,6 +150,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     gpu::init();
     kv::init();
     accel::init();
+    audio::init();
     linux::init();
     ext::init();
     snap::init();

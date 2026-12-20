@@ -141,6 +141,8 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
         | Obj::Input(_)
         | Obj::NetDev
         | Obj::NetLane(_)
+        | Obj::AudioDev
+        | Obj::AudioStream(_)
         | Obj::BusNode(_)
         | Obj::InetDev(_)
         | Obj::Kmsg
@@ -855,6 +857,7 @@ impl<S: UserSpace> Linux<S> {
             klog,
             data,
             wx,
+            audio,
             intents,
             rights: _,
         } = match self.new_agent(host, &inst.proc.comm, inst.proc.rights, &crate::caps::Scope::default()) {
@@ -896,6 +899,7 @@ impl<S: UserSpace> Linux<S> {
             klog,
             data,
             wx,
+            audio,
             intents,
             scope: crate::caps::Scope::initial(),
             scopes: Vec::new(),

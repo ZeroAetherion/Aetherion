@@ -191,6 +191,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Ptm(n) => self.pty_closed(n, true),
             Obj::Pts(n) => self.pty_closed(n, false),
             Obj::NetLane(lane) => self.close_netlane(lane),
+            Obj::AudioStream(s) => self.close_audiostream(s),
             Obj::BusNode(desc) => self.close_bus_node(desc),
             Obj::InetDev(token) => self.close_inet_dev(token),
             Obj::Kmsg => {}
@@ -611,6 +612,8 @@ impl<S: UserSpace> Linux<S> {
                     self.open_attest(host, pid)?
                 } else if d == Dev::Net {
                     self.open_netdev(host, pid)?
+                } else if d == Dev::Audio {
+                    self.open_audio_dev(host, pid)?
                 } else if d == Dev::Bus {
                     self.open_bus_node()?
                 } else if d == Dev::Data {
@@ -754,8 +757,13 @@ impl<S: UserSpace> Linux<S> {
             }
             Obj::NetDev
             | Obj::NetLane(_)
-            | Obj::Dev(Dev::Net | Dev::Bus | Dev::Inet | Dev::Kmsg | Dev::Input(_), _) => {
+            | Obj::AudioDev
+            | Obj::Dev(Dev::Net | Dev::Bus | Dev::Inet | Dev::Kmsg | Dev::Audio | Dev::Input(_), _) => {
                 return Err(EINVAL);
+            }
+            Obj::AudioStream(s) => {
+                let s = *s;
+                return if at.is_some() { Err(ESPIPE) } else { self.audiostream_read(tid, s, iov, nonblock) };
             }
             Obj::InetDev(t) => {
                 let t = *t;
@@ -956,7 +964,10 @@ impl<S: UserSpace> Linux<S> {
             }
             return Ok(Some(n));
         }
-        if matches!(f.obj, Obj::Input(_) | Obj::NetDev | Obj::NetLane(_) | Obj::Drm { .. }) {
+        if matches!(
+            f.obj,
+            Obj::Input(_) | Obj::NetDev | Obj::NetLane(_) | Obj::AudioDev | Obj::AudioStream(_) | Obj::Drm { .. }
+        ) {
             return Err(EINVAL);
         }
         if matches!(self.files.get(&id).map(|f| &f.obj), Some(Obj::Kmsg)) {
@@ -1072,11 +1083,13 @@ impl<S: UserSpace> Linux<S> {
             Obj::Ptm(_) => chardev(vfs::makedev(5, 2)),
             Obj::Pts(n) => chardev(vfs::makedev(136, *n)),
             Obj::NetDev => chardev(vfs::makedev(10, 242)),
+            Obj::AudioDev => chardev(vfs::makedev(10, 246)),
             Obj::BusNode(_) => chardev(vfs::makedev(10, 243)),
             Obj::InetDev(_) => chardev(vfs::makedev(10, 244)),
             Obj::Kmsg => chardev(vfs::makedev(1, 11)),
             Obj::EventFd(_) | Obj::TimerFd(_) | Obj::Ruleset(_) => StatBuf::new(DEV_PROC + 10, file_ino, Kind::File, 0),
             Obj::NetLane(l) => StatBuf::new(DEV_PROC + 9, *l, Kind::File, 0),
+            Obj::AudioStream(s) => StatBuf::new(DEV_PROC + 9, *s, Kind::File, 0),
             // `/sys` files report a sysfs attribute's size, as `stat` does.
             Obj::Synth { path, .. } if path.starts_with("/sys/") => {
                 StatBuf::new(DEV_PROC + 1, procfs::ino(path), Kind::File, crate::sysfs::ATTR_SIZE)
@@ -1327,10 +1340,11 @@ impl<S: UserSpace> Linux<S> {
             Obj::Dev(Dev::Console, _) => self.tty_readiness(),
             Obj::Ptm(n) => self.pty_readiness((*n, true)),
             Obj::Pts(n) => self.pty_readiness((*n, false)),
-            Obj::Epoll { .. } | Obj::NetDev => 0,
+            Obj::Epoll { .. } | Obj::NetDev | Obj::AudioDev => 0,
             Obj::Unix(s) => self.sock_readiness(*s),
             Obj::Input(_) => self.input_readiness(file),
             Obj::NetLane(l) => self.netlane_readiness(*l),
+            Obj::AudioStream(s) => self.audiostream_readiness(*s),
             Obj::BusNode(d) => self.bus_node_readiness(*d),
             Obj::InetDev(t) => self.inet_dev_readiness(*t),
             Obj::Kmsg => self.files.get(&file).map_or(ev::NVAL, |f| self.kmsg_readiness(f.off)),
@@ -1380,6 +1394,10 @@ impl<S: UserSpace> Linux<S> {
                 Some(Obj::NetLane(l)) => {
                     let l = *l;
                     self.netlane_wait(tid, l);
+                }
+                Some(Obj::AudioStream(s)) => {
+                    let s = *s;
+                    self.audiostream_wait(tid, s);
                 }
                 Some(_) => match self.files.get_mut(&f).map(|f| &mut f.obj) {
                     Some(Obj::EventFd(crate::eventfd::Counter { wq, .. }))

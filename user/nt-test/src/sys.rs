@@ -125,6 +125,14 @@ const STRUCT_IOCTLS: &[u32] = &[
     ioc(3, b'N', 0x06, 96),
     ioc(1, b'N', 0x07, 8),
     ioc(1, b'N', 0x09, 16),
+    // /dev/aetherion-audio: INFO, ENDPOINT, OPEN, stream INFO, START and
+    // STOP (no argument)
+    ioc(2, b'A', 0x01, 32),
+    ioc(3, b'A', 0x02, 64),
+    ioc(1, b'A', 0x03, 32),
+    ioc(2, b'A', 0x04, 64),
+    ioc(0, b'A', 0x05, 0),
+    ioc(0, b'A', 0x06, 0),
     // directory snapshots: CREATE, ROLLBACK, DROP (LIST embeds an output
     // pointer: `snap_list`)
     ioc(2, b'P', 0x10, 40),

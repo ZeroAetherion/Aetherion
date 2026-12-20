@@ -180,6 +180,18 @@ pub enum Object {
     /// `prctl(PR_AETHERION_WX, ENABLE)` and then map private W+X pages).
     /// Ring-0 W^X is never affected.
     WxCompat(u64),
+    /// The audio service of seraph-audio (`/dev/aetherion-audio`: READ =
+    /// list devices, endpoints and formats; READ | WRITE = open playback
+    /// streams; READ | EXECUTE = open capture streams, a microphone). Each
+    /// stream is minted as an [`Object::AudioStream`] child, so revoking it
+    /// closes every stream opened through it.
+    Audio(u64),
+    /// One PCM stream of the audio service (READ = its status, its ring,
+    /// start and stop; it carries the rights of the `Audio` capability it
+    /// was opened through). Deleting or revoking it closes the
+    /// stream: the device is stopped and its ring unmapped from the
+    /// device's IOMMU domain before the memory is freed.
+    AudioStream(u64),
 }
 
 /// Lifecycle of a live agent.

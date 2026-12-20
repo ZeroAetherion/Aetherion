@@ -179,6 +179,11 @@ Aetherion is a research-grade kernel. Please read this list before building on i
   storage yet. QEMU's hub is full speed only, so the high-speed hub paths are host-tested only.
   Interrupts are remapped on AMD-Vi and Intel VT-d units that offer it (MSI / MSI-X only: no I/O APIC
   pin is used); on a unit that does not, MSIs pass through untranslated.
+  Audio: Intel / AMD High Definition Audio controllers with analog codecs, served to Ring 3 as
+  zero-copy PCM streams (`/dev/aetherion-audio`, `docs/abi/aetherion-audio.md`); tested against
+  QEMU's `intel-hda` only, with no mixer or volume control and no HDMI / S/PDIF output. USB Audio
+  Class 2.0 is a host-tested descriptor parser and stream state machine: no USB audio device is
+  driven yet (the xHCI driver has no isochronous transfers).
 - **Network:** a UDP streaming mesh, not a general TCP/IP stack. Mesh lanes serve kernel clients
   and Ring 3 (`/dev/aetherion-net`), one receiving stream per NIC, and sessions without a
   pre-shared key are encrypted but not authenticated (an active man-in-the-middle is possible).

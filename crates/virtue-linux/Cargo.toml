@@ -24,6 +24,8 @@ cherub-crypto.workspace = true
 ophanim-snap.workspace = true
 # Native Win32 / NT fast paths (WIN32_IMPORT / WIN32_CALL).
 virtue-win32.workspace = true
+# The shared PCM ring layout (/dev/aetherion-audio reads a stream's status page).
+seraph-audio.workspace = true
 
 [lints]
 workspace = true

@@ -74,6 +74,8 @@ struct TestHost {
     /// The USB snapshot `/sys/bus/usb` reads (tests replace it to model
     /// hot plug).
     pub(crate) usb: crate::sysfs::UsbTree,
+    /// The audio service behind `/dev/aetherion-audio`.
+    audio: audio::SoftAudio,
 }
 
 /// What the test host's `sys.status` answers.
@@ -386,6 +388,26 @@ impl Host for TestHost {
         self.net_ipv4 = (ip, gw);
         Ok(())
     }
+    fn audio_info(&mut self, agent: AgentId, cap: CapId) -> Result<crate::audio::AudioInfo, Errno> {
+        self.audio.info(&mut self.reg, agent, cap)
+    }
+    fn audio_endpoint(&mut self, agent: AgentId, cap: CapId, index: u32) -> Result<crate::audio::EndpointFacts, Errno> {
+        self.audio.endpoint(&mut self.reg, agent, cap, index)
+    }
+    fn audio_open(
+        &mut self,
+        agent: AgentId,
+        cap: CapId,
+        spec: &crate::audio::AudioSpec,
+    ) -> Result<crate::audio::AudioStream<SoftMemory>, Errno> {
+        self.audio.open(&mut self.reg, agent, cap, spec)
+    }
+    fn audio_ctl(&mut self, agent: AgentId, stream: u64, start: bool) -> Result<(), Errno> {
+        self.audio.ctl(&mut self.reg, agent, stream, start)
+    }
+    fn audio_close(&mut self, _agent: AgentId, stream: u64) {
+        self.audio.close(&mut self.reg, stream)
+    }
     fn net_close(&mut self, _agent: AgentId, stream: u64) {
         assert!(self.net.remove(&stream).is_some(), "stream {stream} closed twice");
     }
@@ -508,6 +530,8 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
     let inet_cap = reg.grant_original(me, Object::InetProvider(1), Rights::EXECUTE | Rights::GRANT).unwrap();
     let klog_cap = reg.grant_original(me, Object::KernelLog(1), Rights::READ | Rights::GRANT).unwrap();
     let wx_cap = reg.grant_original(me, Object::WxCompat(1), Rights::EXECUTE | Rights::GRANT).unwrap();
+    let audio_rights = Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT;
+    let audio_cap = reg.grant_original(me, Object::Audio(1), audio_rights).unwrap();
     // The bus: the kernel's namespaces are init's there; here the
     // personality owns them (it only needs the delegated copies).
     let mut bus = dominion_bus::Bus::new();
@@ -534,6 +558,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         klog: Some(klog_cap),
         data: None,
         wx: Some(wx_cap),
+        audio: Some(audio_cap),
         app: Some(app_ns),
         kintents: [Some(status_cap), None, None, None],
     });
@@ -581,6 +606,7 @@ fn world_cfg(gpu: bool, ntsync: bool) -> World {
         data_failures: 0,
         data_backoff: false,
         usb: crate::sysfs::UsbTree::default(),
+        audio: audio::SoftAudio::new(me),
     };
     World { l, h, me, ctx: BTreeMap::new(), woken: BTreeSet::new(), jobs: 0, agents0, caps0 }
 }
@@ -793,6 +819,9 @@ impl World {
         assert_eq!(self.l.socket_residue(), (0, 0), "sockets, bound names");
         assert_eq!(self.l.shm_residue(), (0, 0), "shared objects, pages");
         assert_eq!(self.l.net_residue(), 0, "Ring-3 mesh lanes");
+        assert_eq!(self.l.audio_residue(), 0, "PCM streams");
+        assert!(self.h.audio.streams.is_empty(), "PCM streams left open at the device");
+        assert_eq!(self.h.audio.charged, 0, "PCM stream memory still charged");
         assert_eq!(self.l.pty_residue(), 0, "pseudo-terminal pairs");
         assert_eq!(self.l.epoll_residue(), 0, "epoll interest in closed descriptions");
         assert_eq!(self.l.bus_residue(), (0, 0, 0), "bus descriptors, served intents, calls");
@@ -3911,6 +3940,8 @@ mod sysfs;
 #[path = "tests_exec.rs"]
 mod exec;
 
+#[path = "tests_audio.rs"]
+mod audio;
 #[path = "tests_inet.rs"]
 mod inet;
 #[path = "tests_inetp.rs"]

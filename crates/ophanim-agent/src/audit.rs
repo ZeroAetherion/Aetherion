@@ -163,6 +163,14 @@ pub enum AuditKind {
     /// An unlock of an encrypted volume was refused (a = volume id, b = errno | pid << 16;
     /// a wrong passphrase is `EKEYREJECTED`).
     DataUnlockDenied,
+    /// The agent opened a PCM stream (a = stream id, b = endpoint index |
+    /// 1 << 32 for capture).
+    AudioOpened,
+    /// The agent's PCM stream was closed (a = stream id, b = periods it
+    /// completed).
+    AudioClosed,
+    /// An audio request was refused (a = stream id or 0, b = errno).
+    AudioDenied,
 }
 
 /// One immutable log record.

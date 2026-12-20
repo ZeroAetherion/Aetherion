@@ -20,6 +20,7 @@ dependencies = [
  "power-ext",
  "power-iommu",
  "power-net-mesh",
+ "seraph-audio",
  "seraph-console",
  "seraph-frame",
  "seraph-gpu",
@@ -160,6 +161,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "seraph-audio"
+version = "4.3.3"
+dependencies = [
+ "cherub-cap",
+ "ophanim-agent",
+ "power-iommu",
+ "seraph-frame",
+ "seraph-usb",
+]
+
+[[package]]
 name = "seraph-console"
 version = "4.3.3"
 
@@ -238,6 +250,7 @@ dependencies = [
  "ophanim-agent",
  "ophanim-attest",
  "ophanim-snap",
+ "seraph-audio",
  "seraph-frame",
  "seraph-gpu",
  "virtue-win32",

@@ -482,6 +482,40 @@ impl Host for KernelHost {
         crate::net::open_user(agent, net, spec).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
     }
 
+    fn audio_info(
+        &mut self,
+        agent: ophanim_agent::AgentId,
+        cap: cherub_cap::CapId,
+    ) -> Result<virtue_linux::audio::AudioInfo, Errno> {
+        crate::audio::info(agent, cap).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
+    fn audio_endpoint(
+        &mut self,
+        agent: ophanim_agent::AgentId,
+        cap: cherub_cap::CapId,
+        index: u32,
+    ) -> Result<virtue_linux::audio::EndpointFacts, Errno> {
+        crate::audio::endpoint(agent, cap, index).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
+    fn audio_open(
+        &mut self,
+        agent: ophanim_agent::AgentId,
+        cap: cherub_cap::CapId,
+        spec: &virtue_linux::audio::AudioSpec,
+    ) -> Result<virtue_linux::audio::AudioStream<SharedMemory>, Errno> {
+        crate::audio::open(agent, cap, spec).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
+    fn audio_ctl(&mut self, agent: ophanim_agent::AgentId, stream: u64, start: bool) -> Result<(), Errno> {
+        crate::audio::ctl(agent, stream, start).map_err(|e| Errno::try_from(-e).unwrap_or(errno::EIO))
+    }
+
+    fn audio_close(&mut self, _agent: ophanim_agent::AgentId, stream: u64) {
+        crate::audio::close(stream);
+    }
+
     fn net_close(&mut self, _agent: ophanim_agent::AgentId, stream: u64) {
         crate::net::close_user(stream);
     }
@@ -800,6 +834,8 @@ pub struct Snapshot {
     pub locks: (usize, usize),
     /// Futex wait queues (private and shared).
     pub futexes: usize,
+    /// `/dev/aetherion-audio` stream descriptors.
+    pub audio: usize,
 }
 
 /// Current counters (`None`: no personality).
@@ -825,6 +861,7 @@ pub fn snapshot() -> Option<Snapshot> {
         inet: l.inet_residue(),
         locks: l.lock_residue(),
         futexes: l.futex_residue(),
+        audio: l.audio_residue(),
     })
 }
 
@@ -917,6 +954,15 @@ pub fn init() -> bool {
             }
             None => None,
         };
+        // PCM streams (`/dev/aetherion-audio`, capability kind 17), when an
+        // HDA controller is up: READ queries, WRITE plays, EXECUTE captures;
+        // `init` keeps the original.
+        let audio = match crate::audio::init_cap() {
+            Some(c) => {
+                Some(r.delegate(init, c, to_linux, Rights::READ | Rights::WRITE | Rights::EXECUTE | Rights::GRANT)?)
+            }
+            None => None,
+        };
         // The bus (`/dev/aetherion-bus`): WRITE on `app` (writers register
         // `app.*` intents) and EXECUTE on the kernel's own intents.
         let mut app = None;
@@ -947,6 +993,7 @@ pub fn init() -> bool {
             klog,
             data,
             wx,
+            audio,
             kintents,
         })
     })
@@ -976,6 +1023,11 @@ pub fn init() -> bool {
         "  linux       kernel log cap -> /dev/kmsg + syslog (read-only, {} KiB record log)",
         crate::console::kmsg().capacity() / 1024
     );
+    if cfg.audio.is_some() {
+        kprintln!(
+            "  linux       audio cap -> /dev/aetherion-audio (PCM rings mapped into Ring 3; capture needs EXECUTE)"
+        );
+    }
     true
 }
 
@@ -1083,6 +1135,13 @@ fn inventory() -> sysfs::Inventory {
 /// Wake pollers of Ring-3 mesh lanes (`net_keeper` completed entries).
 pub fn net_wake() {
     with_linux(|l, _| l.net_wake());
+}
+
+/// The audio service made progress (periods completed, a stream stopped,
+/// failed or was closed): wake the threads waiting on stream descriptors.
+/// Called by `audio_keeper` with `AUDIO` dropped.
+pub fn audio_wake() {
+    with_linux(|l, _| l.audio_wake());
 }
 
 /// A keyboard is attached: Ring-3 stdin and `/dev/tty` read it from now on.

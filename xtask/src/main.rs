@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+mod audio;
 mod disk;
 mod dynelf;
 mod frame_refs;
@@ -1644,6 +1645,51 @@ const fn xhci_case(name: &'static str, iommu: &'static [&'static str]) -> SelfTe
     SelfTest { qemu: iommu, feature: "xhci", hid_input: true, ..case(name, EXIT_FINISHED, XHCI_EXPECT) }
 }
 
+const AUDIO_EXPECT: &[&str] = &[
+    " HDA 1.0 8086:2668: IOMMU domain ",
+    " codec 0 1af4:0012 ",
+    " codec 1 1af4:0022 ",
+    "PCM rings are the devices' DMA buffers (zero-copy), capability Audio(1) -> init",
+    "audio cap -> /dev/aetherion-audio",
+    " HDA 1.0: reset, CORB/RIRB 256/256, 4 out + 4 in stream descriptors, IOMMU domain ",
+    "codecs 1af40012 ",
+    "selftest: audio interrupt: ",
+    "selftest: audio playback: 24576 frames of the kernel's voice through a read-only ring at IOVA ",
+    "stop left silence, restart at frame ",
+    "selftest: audio capture: ",
+    "selftest: audio DMA firewall: a playback and a capture stream whose descriptor lists name kernel page ",
+    "page unchanged",
+    "selftest: audio authority: READ queries and opens nothing (-13)",
+    "a deleted capability closed its running stream",
+    "nt-test: audio playback: 24576 frames of the Ring-3 voice in ",
+    "nt-test: audio capture: ",
+    "nt-test: audio children: capture EACCES by default, granted after SET_CHILD_SCOPE(17, 7); playback either way",
+    "nt-test: audio OK (3 endpoints; a closed stream's pages stay mapped, its status CLOSED)",
+    "nt-test: audio ro: 3 endpoints listed, playback and capture streams EACCES for a reader",
+    "selftest: audio Ring 3: nt-test played its voice and captured through /dev/aetherion-audio",
+    "selftest: audio run 1: OK",
+    "selftest: audio run 2: OK",
+    "selftest: audio run 3: OK",
+    "selftest: audio third run left every count as the second: zero leaks",
+    "selftest: audio OK",
+    "  audio       ",
+    BOOT_COMPLETE,
+];
+
+/// The HDA self-test under the IOMMU `iommu` names: an `intel-hda` controller
+/// with two codecs ([`audio::qemu_args`], added by the runner: the first one's
+/// output is recorded to a WAV file, which [`audio::verify`] then judges), on
+/// the Linux image for `nt-test audio`.
+const fn audio_case(name: &'static str, iommu: &'static [&'static str]) -> SelfTest {
+    SelfTest {
+        qemu: iommu,
+        feature: "audio",
+        disk_mib: LINUX_DISK_MIB,
+        linux: true,
+        ..case(name, EXIT_FINISHED, AUDIO_EXPECT)
+    }
+}
+
 const DESKTOP_EXPECT: &[&str] = &[
     "gpu         GOP framebuffer ",
     "as simpledrm (/dev/dri/card0, one fixed mode, CPU blits)",
@@ -2670,6 +2716,8 @@ const SELFTESTS: &[SelfTest] = &[
     ),
     xhci_case("xhci", &["-device", "intel-iommu,intremap=on"]),
     xhci_case("xhci-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
+    audio_case("audio", &["-device", "intel-iommu,intremap=on"]),
+    audio_case("audio-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
     hub_case("hub", &["-device", "intel-iommu,intremap=on"]),
     hub_case("hub-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
     desktop_case("desktop", &["-device", "intel-iommu,intremap=on"]),
@@ -3285,6 +3333,12 @@ fn selftest(opts: &Opts) -> Result {
             qemu_extra.push("-device".into());
             qemu_extra.push("usb-storage,bus=xhci.0,port=1,drive=decoy".into());
         }
+        // The audio cases: QEMU records what the first codec plays.
+        let wav = (case.feature == "audio").then(|| logs.join(format!("{}.wav", case.name)));
+        if let Some(w) = &wav {
+            let _ = fs::remove_file(w);
+            qemu_extra.extend(audio::qemu_args(w));
+        }
         if case.hid_input {
             let devices: &[&str] = if case.feature == "hub" { &HUB_DEVICES } else { &XHCI_DEVICES };
             qemu_extra.extend(devices.iter().map(OsString::from));
@@ -3407,6 +3461,16 @@ fn selftest(opts: &Opts) -> Result {
                     problems.push(format!("PCR 8: the kernel measured {logged}.., the ELF gives {}", hex(&pcr)))
                 }
                 Err(e) => problems.push(format!("PCR 8 from the kernel ELF: {e}")),
+            }
+        }
+        // QEMU has exited: the recording is complete on disk.
+        if let Some(w) = &wav
+            && problems.is_empty()
+        {
+            let read = fs::read(w).map_err(|e| format!("{}: {e}", w.display()));
+            match read.and_then(|b| audio::verify(&b, audio::xruns(&log).unwrap_or(0))) {
+                Ok(note) => notes.push(note),
+                Err(e) => problems.push(format!("recording: {e} ({})", w.display())),
             }
         }
         if case.screenshot {
@@ -3590,6 +3654,8 @@ fn test() -> Result {
         "power-net-mesh",
         "-p",
         "seraph-usb",
+        "-p",
+        "seraph-audio",
         "-p",
         "xtask",
     ]))

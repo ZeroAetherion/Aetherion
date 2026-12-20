@@ -356,6 +356,10 @@ pub mod ep_type {
     pub const BULK_IN: u32 = 6;
     /// Control (bidirectional).
     pub const CONTROL: u32 = 4;
+    /// Isochronous OUT (USB audio: `seraph-audio`'s UAC2 endpoints).
+    pub const ISOCH_OUT: u32 = 1;
+    /// Isochronous IN.
+    pub const ISOCH_IN: u32 = 5;
 }
 
 /// Device contexts: slot context, endpoint contexts, input control

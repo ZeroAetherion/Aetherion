@@ -1,0 +1,21 @@
+[package]
+name = "seraph-audio"
+description = "Aetherion low-latency audio (safe Rust): IOMMU-confined Intel/AMD High Definition Audio controller driver (CORB/RIRB, codec widget graphs, BDL stream engine over zero-copy shared PCM rings, IOC interrupts), the shared PCM ring ABI, and the USB Audio Class 2.0 descriptor parser + isochronous stream state machine."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seraph-frame.workspace = true
+power-iommu.workspace = true
+# Stream capabilities, budgets and audit (service.rs).
+ophanim-agent.workspace = true
+cherub-cap.workspace = true
+# USB requests, speeds and transport errors (uac2.rs).
+seraph-usb.workspace = true
+
+[lints]
+workspace = true

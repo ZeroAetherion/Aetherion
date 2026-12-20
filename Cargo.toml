@@ -22,6 +22,7 @@ members = [
     "crates/seraph-hv",
     "crates/power-net-mesh",
     "crates/seraph-usb",
+    "crates/seraph-audio",
     "crates/cherub-fs",
     "crates/virtue-linux",
     "crates/seraph-console",
@@ -52,6 +53,7 @@ default-members = [
     "crates/seraph-hv",
     "crates/power-net-mesh",
     "crates/seraph-usb",
+    "crates/seraph-audio",
     "crates/cherub-fs",
     "crates/virtue-linux",
     "crates/seraph-console",
@@ -93,6 +95,7 @@ virtue-adapt = { path = "crates/virtue-adapt" }
 seraph-hv = { path = "crates/seraph-hv" }
 power-net-mesh = { path = "crates/power-net-mesh" }
 seraph-usb = { path = "crates/seraph-usb" }
+seraph-audio = { path = "crates/seraph-audio" }
 virtue-linux = { path = "crates/virtue-linux" }
 seraph-console = { path = "crates/seraph-console" }
 

@@ -3,9 +3,8 @@
 //! Every process is an agent holding attenuated copies of the personality's
 //! capabilities (volume, GPU, NT sync, block lane, attestation, input,
 //! power, mesh, mesh policy, the `app` intent namespace, log record files,
-//! the network-provider seat)
-//! plus EXECUTE on
-//! intents. Through this `prctl` a process can
+//! the network-provider seat, the kernel log, `/data`, the W^X opt-in, the
+//! audio devices) plus EXECUTE on intents. Through this `prctl` a process can
 //!
 //! * `LIST` them: kind, rights (READ 1, WRITE 2, EXECUTE 4) and the
 //!   capability handle (the value an intent field such as `net.status`'s
@@ -94,11 +93,25 @@ pub mod kind {
     /// The W^X compatibility opt-in (`prctl(PR_AETHERION_WX)`, EXECUTE;
     /// PUI-42). Not in a process's default child scope.
     pub const WX_COMPAT: u32 = 15;
-    /// The last capability kind (kinds are `VOLUME..=LAST`).
+    /// The last capability kind below [`INTENT`] (see [`held`]).
     pub const LAST: u32 = WX_COMPAT;
     /// An intent (EXECUTE invokes it).
     pub const INTENT: u32 = 16;
+    /// The audio devices (`/dev/aetherion-audio`): READ lists them, WRITE
+    /// opens playback streams, EXECUTE opens capture streams. A process's
+    /// default child scope keeps EXECUTE back (a microphone listens).
+    pub const AUDIO: u32 = 17;
+    /// The highest kind number (the scope table's last index).
+    pub const TOP: u32 = AUDIO;
+    /// The capability kinds a process holds one capability of: `VOLUME..=LAST`
+    /// and the kinds numbered after [`INTENT`].
+    pub fn held() -> impl Iterator<Item = u32> {
+        (VOLUME..=LAST).chain([AUDIO])
+    }
 }
+
+/// Entries of a [`Scope`] (index = kind).
+pub const KINDS: usize = kind::TOP as usize + 1;
 
 /// Bytes of a `LIST` entry: `u32 kind; u32 rights; u64 handle`.
 pub const ENTRY: usize = 16;
@@ -107,23 +120,36 @@ const MASK: u8 = 0b111;
 
 /// Per-kind rights masks (index = kind; 0 unused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Scope(pub [Rights; 17]);
+pub struct Scope(pub [Rights; KINDS]);
 
 impl Default for Scope {
     fn default() -> Self {
-        Self([Rights::ALL; 17])
+        Self([Rights::ALL; KINDS])
     }
 }
 
 impl Scope {
     /// A process's own child scope when it starts: everything but the W^X
-    /// compatibility opt-in (kind 15), which a parent passes on only on
-    /// purpose (`SET_CHILD_SCOPE(15, EXECUTE)`). [`Scope::default`] (all
-    /// rights) is the limit for a process the kernel starts.
+    /// compatibility opt-in (kind 15) and audio capture (EXECUTE of kind
+    /// 17), which a parent passes on only on purpose
+    /// (`SET_CHILD_SCOPE(15, EXECUTE)`, `SET_CHILD_SCOPE(17, ...)`).
+    /// [`Scope::default`] (all rights) is the limit for a process the
+    /// kernel starts.
     pub fn initial() -> Self {
         let mut s = Self::default();
         s.0[kind::WX_COMPAT as usize] = Rights::NONE;
+        s.0[kind::AUDIO as usize] = Rights::READ | Rights::WRITE;
         s
+    }
+
+    /// `SET_CHILD_SCOPE(0, mask)`: every kind takes `mask`, but the rights
+    /// only ever passed on by name stay as they are (the W^X opt-in, audio
+    /// capture).
+    pub fn set_all(&mut self, mask: Rights) {
+        let (wx, capture) = (self.get(kind::WX_COMPAT), self.get(kind::AUDIO) & Rights::EXECUTE);
+        *self = Self([mask; KINDS]);
+        self.0[kind::WX_COMPAT as usize] = wx;
+        self.0[kind::AUDIO as usize] = mask.without(Rights::EXECUTE) | capture;
     }
 
     /// The mask for `kind`.
@@ -133,7 +159,7 @@ impl Scope {
 }
 
 fn valid(kind: u32) -> bool {
-    (kind::VOLUME..=kind::LAST).contains(&kind)
+    (kind::VOLUME..=kind::LAST).contains(&kind) || kind == kind::AUDIO
 }
 
 fn abi_rights(bits: u64) -> Result<Rights, Errno> {
@@ -144,7 +170,7 @@ fn abi_rights(bits: u64) -> Result<Rights, Errno> {
 }
 
 impl Proc {
-    /// The capability of `kind` (1..=15).
+    /// The capability of `kind` ([`kind::held`]).
     pub(crate) fn cap_of(&self, kind: u32) -> Option<CapId> {
         match kind {
             kind::VOLUME => self.vol,
@@ -162,6 +188,7 @@ impl Proc {
             kind::KERNEL_LOG => self.klog,
             kind::DATA_VOLUME => self.data,
             kind::WX_COMPAT => self.wx,
+            kind::AUDIO => self.audio,
             _ => None,
         }
     }
@@ -183,6 +210,7 @@ impl Proc {
             kind::KERNEL_LOG => &mut self.klog,
             kind::DATA_VOLUME => &mut self.data,
             kind::WX_COMPAT => &mut self.wx,
+            kind::AUDIO => &mut self.audio,
             _ => return None,
         })
     }
@@ -190,8 +218,8 @@ impl Proc {
     /// The most a child of this process may hold, per kind: its own
     /// current rights masked by its child scope.
     pub(crate) fn child_limits(&self) -> Scope {
-        let mut s = Scope([Rights::NONE; 17]);
-        for k in kind::VOLUME..=kind::LAST {
+        let mut s = Scope([Rights::NONE; KINDS]);
+        for k in kind::held() {
             s.0[k as usize] = self.cap_of(k).map_or(Rights::NONE, |c| c.rights()) & self.scope.get(k);
         }
         // A scoped process's device rights follow its overall rights; its
@@ -224,11 +252,9 @@ impl<S: UserSpace> Linux<S> {
                 let mask = abi_rights(a[3])?;
                 let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
                 if k == 0 {
-                    // Every kind but the W^X opt-in, which is only ever
-                    // passed on by name.
-                    let wx = p.scope.get(kind::WX_COMPAT);
-                    p.scope = Scope([mask; 17]);
-                    p.scope.0[kind::WX_COMPAT as usize] = wx;
+                    // Every kind but the W^X opt-in and audio capture,
+                    // which are only ever passed on by name.
+                    p.scope.set_all(mask);
                 } else if valid(k) || k == kind::INTENT {
                     p.scope.0[k as usize] = mask;
                 } else {
@@ -295,7 +321,7 @@ impl<S: UserSpace> Linux<S> {
     fn caps_list<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, pid: Id, buf: u64, capacity: u64) -> SysResult {
         let p = self.procs.get(&pid).ok_or(ESRCH)?;
         let agent = p.agent;
-        let mut held: alloc::vec::Vec<(u32, CapId)> = (kind::VOLUME..=kind::LAST)
+        let mut held: alloc::vec::Vec<(u32, CapId)> = kind::held()
             .filter(|&k| k != kind::VOLUME || p.scopes.is_empty())
             .filter_map(|k| p.cap_of(k).map(|c| (k, c)))
             .collect();
@@ -346,6 +372,7 @@ impl<S: UserSpace> Linux<S> {
             kind::KERNEL_LOG => cfg.klog,
             kind::DATA_VOLUME => cfg.data,
             kind::WX_COMPAT => cfg.wx,
+            kind::AUDIO => cfg.audio,
             _ => cfg.app,
         };
         let p = self.procs.get(&pid).ok_or(ESRCH)?;

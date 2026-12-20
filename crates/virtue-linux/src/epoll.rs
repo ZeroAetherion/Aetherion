@@ -98,6 +98,7 @@ impl<S: UserSpace> Linux<S> {
             Obj::Pts(n) => self.pty_edges((*n, false)),
             Obj::Input(r) => r.wq.seq(),
             Obj::NetLane(l) => self.netlane_edges(*l),
+            Obj::AudioStream(s) => self.audiostream_edges(*s),
             Obj::BusNode(d) => self.bus_node_edges(*d),
             Obj::InetDev(_) => self.inet_dev_edges(),
             // A record more: a read edge.

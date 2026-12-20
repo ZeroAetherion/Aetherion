@@ -208,6 +208,14 @@ pub(crate) enum HostJob {
     /// Unlock the encrypted `/data` volume (`/dev/aetherion-data`) through
     /// `agent`'s kind-14 capability `cap` (EXECUTE).
     DataUnlock { agent: AgentId, cap: CapId, pass: crate::datadev::Passphrase },
+    /// The audio service's counts through a process's `Object::Audio` (READ).
+    AudioInfo { agent: AgentId, cap: CapId },
+    /// One audio endpoint's facts (READ).
+    AudioEndpoint { agent: AgentId, cap: CapId, index: u32 },
+    /// Open a PCM stream for a process agent (`/dev/aetherion-audio`).
+    AudioOpen { agent: AgentId, cap: CapId, spec: crate::audio::AudioSpec },
+    /// Start or stop a stream `agent` opened.
+    AudioCtl { agent: AgentId, stream: u64, start: bool },
 }
 
 /// What host work produced (`M`: shared memory).
@@ -220,6 +228,9 @@ pub(crate) enum HostVal<M> {
     Policy(crate::netdev::PolicyOut),
     Bus(crate::bus::BusVal),
     Data(Vec<u8>),
+    AudioInfo(crate::audio::AudioInfo),
+    AudioEndpoint(crate::audio::EndpointFacts),
+    AudioStream(crate::audio::AudioStream<M>),
 }
 
 /// Where a write goes.
@@ -767,6 +778,9 @@ pub(crate) enum Close {
     Net { agent: AgentId, stream: u64 },
     /// Withdraw an intent a closed `/dev/aetherion-bus` descriptor served.
     Bus { agent: AgentId, cap: CapId, id: u64 },
+    /// Close a PCM stream (the host's stream handle): device stopped, ring
+    /// out of its IOMMU domain, memory released.
+    Audio { agent: AgentId, stream: u64 },
 }
 
 /// A `MAP_SHARED` file cache to write back and drop ([`crate::shm`]).
@@ -869,6 +883,7 @@ impl<S: UserSpace> Deferred<S> {
                     host.attest(|a| a.unseal(session));
                 }
                 Close::Net { agent, stream } => host.net_close(agent, stream),
+                Close::Audio { agent, stream } => host.audio_close(agent, stream),
                 Close::Bus { agent, cap, id } => {
                     let _ = host.bus(crate::bus::BusJob::Retire { agent, cap, id });
                 }
@@ -955,6 +970,12 @@ fn run_host<H: Host>(host: &mut H, j: HostJob) -> HostResult<H::Space> {
             host.log_write(agent, cap, file, off, &data).map(|()| HostVal::Unit)
         }
         HostJob::DataUnlock { agent, cap, pass } => host.data_unlock(agent, cap, pass.bytes()).map(|()| HostVal::Unit),
+        HostJob::AudioInfo { agent, cap } => host.audio_info(agent, cap).map(HostVal::AudioInfo),
+        HostJob::AudioEndpoint { agent, cap, index } => {
+            host.audio_endpoint(agent, cap, index).map(HostVal::AudioEndpoint)
+        }
+        HostJob::AudioOpen { agent, cap, spec } => host.audio_open(agent, cap, &spec).map(HostVal::AudioStream),
+        HostJob::AudioCtl { agent, stream, start } => host.audio_ctl(agent, stream, start).map(|()| HostVal::Unit),
         HostJob::Membarrier => {
             host.membarrier();
             Ok(HostVal::Unit)
@@ -1823,6 +1844,10 @@ impl<S: UserSpace> Linux<S> {
                 // The agent is the process's (it is in the key); closing by
                 // the host's stream handle needs no agent lookup.
                 self.deferred.close.push(Close::Net { agent: self.cfg.agent, stream: l.stream });
+            }
+            // A PCM stream opened for a call that did not keep it.
+            Out::Host(Ok(HostVal::AudioStream(s))) => {
+                self.deferred.close.push(Close::Audio { agent: self.cfg.agent, stream: s.stream });
             }
             _ => {}
         }

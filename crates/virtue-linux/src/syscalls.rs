@@ -1305,6 +1305,8 @@ impl<S: UserSpace> Linux<S> {
             Obj::Input(_) => return self.input_ioctl(tid, file, req, arg),
             Obj::NetDev => return self.netdev_ioctl(host, tid, pid, req, arg),
             Obj::NetLane(l) => return self.netlane_ioctl(host, tid, l, req, arg),
+            Obj::AudioDev => return self.audiodev_ioctl(host, tid, pid, req, arg),
+            Obj::AudioStream(s) => return self.audiostream_ioctl(tid, s, req, arg),
             Obj::Vol { dir: true, obj, .. } if crate::dirsnap::is_snap_ioctl(req) => {
                 let Obj::Vol { path, .. } = &self.files[&file].obj else { unreachable!() };
                 let path = path.clone();
@@ -1695,6 +1697,9 @@ impl<S: UserSpace> Linux<S> {
         if let Obj::NetLane(lane) = self.file(pid, fd)?.obj {
             return self.netlane_mmap(tid, lane, addr, len, prot, flags & SHARED != 0, fixed, off);
         }
+        if let Obj::AudioStream(s) = self.file(pid, fd)?.obj {
+            return self.audiostream_mmap(tid, s, addr, len, prot, flags & SHARED != 0, fixed, off);
+        }
         let shared = flags & SHARED != 0;
         let f = self.file(pid, fd)?;
         let acc = f.flags & o::ACCMODE;
@@ -1955,6 +1960,7 @@ impl<S: UserSpace> Linux<S> {
             klog,
             data,
             wx,
+            audio,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &limits) {
@@ -2020,6 +2026,7 @@ impl<S: UserSpace> Linux<S> {
             klog,
             data,
             wx,
+            audio,
             intents,
             scope,
             scopes: Vec::new(),

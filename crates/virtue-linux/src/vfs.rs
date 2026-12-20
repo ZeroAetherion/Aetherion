@@ -110,6 +110,8 @@ pub enum Dev {
     Input(u8),
     /// `/dev/aetherion-data` (unlocking the encrypted `/data` volume).
     Data,
+    /// `/dev/aetherion-audio` (PCM streams; opened as its own object).
+    Audio,
 }
 
 /// Device names and their (major, minor) numbers.
@@ -130,6 +132,7 @@ pub const DEVICES: &[(&str, Dev, u32, u32)] = &[
     ("aetherion-bus", Dev::Bus, 10, 243),
     ("aetherion-inet", Dev::Inet, 10, 244),
     ("aetherion-data", Dev::Data, 10, 245),
+    ("aetherion-audio", Dev::Audio, 10, 246),
 ];
 
 /// evdev nodes under `/dev/input`: (name, device, major, minor).

@@ -80,6 +80,7 @@ it (a *reader*); a capability is only given if the machine has the object
 | 14   | `DATA_VOLUME`   | READ, WRITE, EXECUTE | READ         | files under `/data` (the boot stick's persistent volume, when it has one); EXECUTE: directory snapshots there and unlocking an encrypted one (`/dev/aetherion-data`, `aetherion-data.md`). A forked child's never carries EXECUTE |
 | 15   | `WX_COMPAT`     | EXECUTE              | —            | `prctl(PR_AETHERION_WX, ENABLE)`: private W+X mappings (`aetherion-compat.md` section 2). Not in a process's default child scope: a forked child holds it only after `SET_CHILD_SCOPE(15, EXECUTE)`; `SET_CHILD_SCOPE(0, ..)` leaves kind 15 unchanged |
 | 16   | `INTENT`        | EXECUTE              | EXECUTE      | calling one intent (one capability per intent) |
+| 17   | `AUDIO`         | READ, WRITE, EXECUTE | READ         | `/dev/aetherion-audio` (`aetherion-audio.md`): READ lists the audio devices, WRITE opens playback streams, EXECUTE opens capture streams. A process's default child scope is READ, WRITE: a forked child captures only after `SET_CHILD_SCOPE(17, 7)`; `SET_CHILD_SCOPE(0, ..)` leaves the EXECUTE bit of kind 17 unchanged |
 
 A process starts with one `INTENT` capability per kernel intent
 (`sys.status`, `agent.query`); it gains more when a handler grants it one or
@@ -332,9 +333,9 @@ ignored.
 | op | name              | `a`              | `b`                | returns |
 |----|-------------------|------------------|--------------------|---------|
 | 1  | `LIST`            | buffer address   | capacity (entries, ≤ 4096) | number of capabilities held |
-| 2  | `RESTRICT`        | kind (1..=14)    | rights to keep     | 0 |
-| 3  | `SET_CHILD_SCOPE` | kind (1..=14, 16), or 0 = every kind | rights mask | 0 |
-| 4  | `GET_CHILD_SCOPE` | kind (1..=14, 16) | —                 | the mask |
+| 2  | `RESTRICT`        | kind (1..=15, 17) | rights to keep    | 0 |
+| 3  | `SET_CHILD_SCOPE` | kind (1..=17), or 0 = every kind | rights mask | 0 |
+| 4  | `GET_CHILD_SCOPE` | kind (1..=17)    | —                  | the mask |
 | 5  | `RESTRICT_DIRS`   | entries address  | count (1..=64)     | 0 |
 | 6  | `SCOPE_PATH`      | scope handle     | buffer address; `c` = its length | path length |
 
@@ -349,7 +350,7 @@ the process holds (which may be more than `capacity`):
 | 4      | 4    | `rights` (READ 1, WRITE 2, EXECUTE 4); bit 8 (`0x100`) set: a directory scope of the volume (`VOLUME`) or of `/data` (`DATA_VOLUME`) |
 | 8      | 8    | `handle`: the capability's handle in the process's table (stable while it lives) |
 
-Entries come in kind order, `INTENT` entries last. A process restricted to
+Entries come in kind order (1..=15, then 17), `INTENT` entries last. A process restricted to
 directories (`RESTRICT_DIRS`, or Linux's Landlock) lists one `VOLUME` entry
 per directory scope, each marked with bit 8, instead of the whole-volume one
 (a scope under `/data` is a `DATA_VOLUME` entry). Only live capabilities are
@@ -360,7 +361,7 @@ not).
 one with `rights & keep`, irreversibly (a later `RESTRICT` can only remove
 more; asking for more is a successful no-op). `keep` = 0 drops the
 capability. Descriptors opened before keep the rights they were opened
-with. Errors: `EINVAL` (kind outside 1..=14, or bits other than 1, 2, 4),
+with. Errors: `EINVAL` (kind outside 1..=15 and 17, or bits other than 1, 2, 4),
 `ENOENT` (not held), `EBUSY` (something is derived from it, e.g. a Win32
 handle; close those first). Restricting `VOLUME` to drop WRITE makes the
 process a reader for every later check. A restricted process cannot be
@@ -416,7 +417,10 @@ from now on (`fork`, `vfork`, `clone` of a process; inherited across
 mask without EXECUTE gives children no intent capabilities at all. The
 child inherits the scope. A child whose `VOLUME` rights lack WRITE is a
 reader (section 2) for every other kind too. Errors: `EINVAL` (unknown
-kind, bits other than 1, 2, 4). The default scope is 7 for every kind.
+kind, bits other than 1, 2, 4). The default scope is 7 for every kind but
+two that a parent passes on only by name: 0 for kind 15 (`WX_COMPAT`) and 3
+(READ, WRITE) for kind 17 (`AUDIO`: no capture). `SET_CHILD_SCOPE(0, mask)`
+leaves kind 15 and the EXECUTE bit of kind 17 as they were.
 
 **`GET_CHILD_SCOPE(kind)`** returns the mask.
 

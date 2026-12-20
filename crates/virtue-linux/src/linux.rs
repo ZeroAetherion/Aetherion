@@ -113,6 +113,45 @@ pub trait Host {
         let _ = (seq, text);
         crate::kmsg::KlogRead::End
     }
+    /// The audio service's counts through `agent`'s `Object::Audio`
+    /// capability `cap` (READ). Only from jobs (in the kernel this takes the
+    /// audio lock).
+    fn audio_info(&mut self, agent: AgentId, cap: CapId) -> Result<crate::audio::AudioInfo, Errno> {
+        let _ = (agent, cap);
+        Err(ENODEV)
+    }
+    /// Audio endpoint `index`'s facts (READ; `ENODEV` past the last). Only
+    /// from jobs.
+    fn audio_endpoint(&mut self, agent: AgentId, cap: CapId, index: u32) -> Result<crate::audio::EndpointFacts, Errno> {
+        let _ = (agent, cap, index);
+        Err(ENODEV)
+    }
+    /// Open a PCM stream for `agent` (a process agent) through its
+    /// `Object::Audio` capability `cap` (READ | WRITE for a playback
+    /// endpoint, READ | EXECUTE for a capture one): the ring is in the
+    /// device's IOMMU domain when this returns, the stream stopped. Only
+    /// from jobs.
+    fn audio_open(
+        &mut self,
+        agent: AgentId,
+        cap: CapId,
+        spec: &crate::audio::AudioSpec,
+    ) -> Result<crate::audio::AudioStream<<Self::Space as UserSpace>::Shared>, Errno> {
+        let _ = (agent, cap, spec);
+        Err(ENODEV)
+    }
+    /// Start or stop stream `stream` of `agent` (the handle
+    /// [`audio_open`](Self::audio_open) returned). Only from jobs.
+    fn audio_ctl(&mut self, agent: AgentId, stream: u64, start: bool) -> Result<(), Errno> {
+        let _ = (agent, stream, start);
+        Err(ENODEV)
+    }
+    /// Close a stream [`audio_open`](Self::audio_open) opened: the device
+    /// is stopped and the ring unmapped from its IOMMU domain before the
+    /// memory is released. Only from deferred work.
+    fn audio_close(&mut self, agent: AgentId, stream: u64) {
+        let _ = (agent, stream);
+    }
     /// Open a stream lane of the streaming mesh for `agent` (a process
     /// agent) through its `Object::Net` capability `net`, with Ring-3
     /// mappings: the ring (the user claim taken: Ring 3 submits and reaps),
@@ -315,6 +354,10 @@ pub struct Config {
     /// The W^X compatibility opt-in (`Object::WxCompat`, EXECUTE | GRANT;
     /// capability kind 15, PUI-42): `prctl(PR_AETHERION_WX)` needs EXECUTE.
     pub wx: Option<CapId>,
+    /// The audio devices (`Object::Audio`, READ | WRITE | EXECUTE | GRANT;
+    /// capability kind 17) behind `/dev/aetherion-audio`, if a controller is
+    /// attached.
+    pub audio: Option<CapId>,
     /// Kernel intents (`Object::Intent`, EXECUTE | GRANT) every process may
     /// call through `/dev/aetherion-bus` (`sys.status`, `agent.query`,
     /// `net.status`).
@@ -562,6 +605,10 @@ pub(crate) enum Obj {
     NetDev,
     /// A Ring-3 mesh stream lane ([`crate::netdev`]).
     NetLane(u64),
+    /// An open `/dev/aetherion-audio` ([`crate::audio`]).
+    AudioDev,
+    /// A PCM stream ([`crate::audio`]).
+    AudioStream(u64),
     /// The master of pseudo-terminal pair `n` ([`crate::pty`]).
     Ptm(u32),
     /// The slave of pseudo-terminal pair `n` (`/dev/pts/N`).
@@ -734,6 +781,10 @@ pub(crate) struct Proc {
     /// writers hold it; a forked child only under a child scope that keeps
     /// it (`SET_CHILD_SCOPE(15, EXECUTE)`).
     pub wx: Option<CapId>,
+    /// The audio devices (kind 17, `/dev/aetherion-audio`): READ queries,
+    /// WRITE plays, EXECUTE captures (a forked child captures only under a
+    /// child scope that names kind 17).
+    pub audio: Option<CapId>,
     /// Intents it may call (EXECUTE): the kernel's, granted and public ones.
     pub intents: Vec<CapId>,
     /// Masks for the capabilities of the processes it forks
@@ -895,6 +946,8 @@ pub struct Linux<S: UserSpace> {
     pub(crate) ptys: crate::pty::Ptys,
     /// Ring-3 mesh lanes.
     pub(crate) net: crate::netdev::NetLanes<S::Shared>,
+    /// PCM streams (`/dev/aetherion-audio`).
+    pub(crate) audio: crate::audio::AudioStreams<S::Shared>,
     /// `/dev/aetherion-bus` descriptors, served intents and calls.
     pub(crate) ibus: crate::bus::BusState,
     /// A handler that returned "would block" asks to be woken by then
@@ -968,6 +1021,7 @@ impl<S: UserSpace> Linux<S> {
             data_locked: false,
             ptys: Default::default(),
             net: Default::default(),
+            audio: Default::default(),
             ibus: Default::default(),
             block_until: None,
         }
@@ -1192,6 +1246,11 @@ impl<S: UserSpace> Linux<S> {
             let data = give(cfg.data, kind::DATA_VOLUME, vol_rights).ok().flatten();
             // The W^X compatibility opt-in (PUI-42): writers only.
             let wx = give(cfg.wx, kind::WX_COMPAT, if writer { Rights::EXECUTE } else { Rights::NONE }).ok().flatten();
+            // Audio: readers list the devices; writers play and capture
+            // (a forked child's limits decide what it keeps).
+            let audio_rights =
+                if writer { Rights::READ | Rights::WRITE | Rights::EXECUTE } else { rights & Rights::READ };
+            let audio = give(cfg.audio, kind::AUDIO, audio_rights).ok().flatten();
             let mut intents = Vec::new();
             for c in cfg.kintents.iter().copied() {
                 if let Ok(Some(c)) = give(c, kind::INTENT, Rights::EXECUTE) {
@@ -1217,6 +1276,7 @@ impl<S: UserSpace> Linux<S> {
                 klog,
                 data,
                 wx,
+                audio,
                 intents,
             })
         })
@@ -1408,6 +1468,7 @@ impl<S: UserSpace> Linux<S> {
             klog,
             data,
             wx,
+            audio,
             intents,
             rights,
         } = match self.new_agent(host, &comm, rights, &crate::caps::Scope::default()) {
@@ -1446,6 +1507,7 @@ impl<S: UserSpace> Linux<S> {
             klog,
             data,
             wx,
+            audio,
             intents,
             scope: crate::caps::Scope::initial(),
             scopes: Vec::new(),
@@ -2069,6 +2131,7 @@ pub(crate) struct NewAgent {
     pub klog: Option<CapId>,
     pub data: Option<CapId>,
     pub wx: Option<CapId>,
+    pub audio: Option<CapId>,
     pub intents: Vec<CapId>,
     /// The process's rights (READ / WRITE) after the limits.
     pub rights: Rights,
