@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.3.3
+## Status: v4.4.0
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -125,7 +125,16 @@ v4.3.3 lifts the 1024-descriptor ceiling (PUI-51): `RLIMIT_NOFILE` is Linux's (1
 default, raised or lowered up to `fs.nr_open` with `setrlimit` / `prlimit64`, inherited by `fork` and
 `execve`), every call that hands out a descriptor stops at the soft limit with Linux's error, a table
 grows only with the descriptors in use, and `stat` of `/proc/<pid>/fd/N` follows the link to the open
-file as Linux does (wineserver holds one descriptor per NT sync object). What exists today:
+file as Linux does (wineserver holds one descriptor per NT sync object). v4.4.0 randomizes the
+address space and closes the last interrupt gap on Intel: the kernel loads at a random page-aligned
+slide below 1 GiB (KASLR, Option A of `docs/design/kaslr-pcr8.md`) while PCR 8 stays the published, reproducible
+value (the image is measured with every relocation normalized back to its link-time addend), and
+every `execve` randomizes the PIE, interpreter, stack, `mmap` base and `brk` (`ADDR_NO_RANDOMIZE`
+turns it off per process); Intel VT-d remaps interrupts as AMD-Vi does, each entry bound to its
+device's requester ID with compatibility-format requests blocked; and `seraph-audio` drives High
+Definition Audio controllers behind the IOMMU as zero-copy PCM streams on `/dev/aetherion-audio`
+(capability kind 17, capture passed on only by name), with a host-tested USB Audio Class 2.0
+foundation. What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -143,9 +152,9 @@ file as Linux does (wineserver holds one descriptor per NT sync object). What ex
 
 Every change must pass:
 
-- **808 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **926 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA and RFC vectors for ChaCha20, BLAKE2b and Argon2id.
-- **63/63 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
+- **68/68 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
   workload (most of them three times) and require **zero leaks** between runs: frames, page tables, heap blocks,
   capabilities, threads, rings, IOMMU mappings and budgets must all return to the same counts.
@@ -229,7 +238,7 @@ cargo xtask repro                   # two release builds at different paths must
                                     # writes the digests and the PCR 8 value to publish
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.3.3 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.4.0 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.

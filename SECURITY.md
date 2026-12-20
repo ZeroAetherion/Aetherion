@@ -18,7 +18,7 @@ time to release a fix before disclosing publicly.
 ### Supported versions
 
 Aetherion is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
-(currently `v4.3.3`). Older tags are not maintained.
+(currently `v4.4.0`). Older tags are not maintained.
 
 ## The trusted computing base
 
@@ -61,6 +61,19 @@ What the kernel is designed to enforce, verified by host tests and QEMU self-tes
   8..256 MiB); a process whose fault finds no memory is OOM-killed, not the kernel.
 - **Hardware hardening:** NX, SMEP and SMAP when the CPU has them; guard pages under every kernel
   stack; double faults on a separate stack.
+- **Address-space randomization (v4.4.0):** the kernel image loads at a random page-aligned slide
+  below 1 GiB (KASLR, Option A of `docs/design/kaslr-pcr8.md`). PCR 8 does not depend on the
+  slide: the loaded image is measured with every relocation slot normalized to its link-time
+  addend, and a malformed or wrongly applied relocation table stops the boot before anything is
+  extended, so the published reproducible PCR 8 holds on every boot. The console prints no kernel
+  virtual address outside fatal trap and panic dumps (checked by every self-test). Every `execve`
+  also randomizes the user layout (PIE and interpreter bases, stack, `mmap` base, `brk`) from the
+  kernel CSPRNG; `ADDR_NO_RANDOMIZE` turns it off per process.
+- **Interrupt remapping (v4.4.0 on Intel VT-d, v4.1.0 on AMD-Vi):** where the IOMMU offers it, a
+  device can raise only the interrupts the kernel wrote an entry for: on VT-d each entry is bound to
+  the device's requester ID (SVT 01), compatibility-format requests (a forged NMI, INIT or ExtINT
+  write) are blocked, and an entry is in use only after its invalidation completed; on AMD-Vi a
+  device without a table has every interrupt aborted.
 - **IOMMU default deny:** every PCIe endpoint starts with bus mastering off, and bus mastering is
   refused unless an enforcing IOMMU (Intel VT-d or AMD-Vi) guards the device. Each driver gives its
   device a fresh domain that maps only the buffers it needs; a page leaves a domain only after the
@@ -97,9 +110,10 @@ Please read these before relying on Aetherion for anything that matters:
   correctness, not resistance to side channels.
 - **Mostly emulation.** Every feature is verified under QEMU; real hardware so far is one AMD
   desktop (Ryzen 7 9800X3D) booting from USB.
-- **Interrupt remapping on AMD-Vi only:** on Intel VT-d, MSIs still pass through the IOMMU
+- **Interrupt remapping needs the IOMMU to offer it:** on a VT-d unit without ECAP.IR (or one the
+  DMAR does not flag for it) and on an AMD-Vi unit whose IVRS lists no I/O APIC, MSIs pass through
   untranslated, so a malicious device can raise interrupts it was not given (DMA itself is still
-  confined).
+  confined). The boot log says which.
 - **`/data` encryption covers `/data` only.** The root volume is not encrypted, and while `/data` is
   unlocked its keys live in kernel memory. The passphrase is the only secret: a weak one falls to
   an offline guessing attack on a stolen stick, however costly Argon2id makes each guess.
