@@ -33,7 +33,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.3.2
+## Status: v4.3.3
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -120,8 +120,12 @@ blocks and free blocks; and `/proc/self`, `/proc/<pid>/exe` and `cwd` are symbol
 memfd true page-cache copy-on-write (PUI-50): an unwritten private page shows the file's live cached
 page, so later `write` / `pwrite` / `ftruncate` and every `MAP_SHARED` mapping are seen at once, as on
 Linux (Wine 11 registers its window classes this way), and only a write to the page gives the
-mapping its own copy; the file is never written through it, `mprotect` to writable included. What
-exists today:
+mapping its own copy; the file is never written through it, `mprotect` to writable included.
+v4.3.3 lifts the 1024-descriptor ceiling (PUI-51): `RLIMIT_NOFILE` is Linux's (1024 / 524288 by
+default, raised or lowered up to `fs.nr_open` with `setrlimit` / `prlimit64`, inherited by `fork` and
+`execve`), every call that hands out a descriptor stops at the soft limit with Linux's error, a table
+grows only with the descriptors in use, and `stat` of `/proc/<pid>/fd/N` follows the link to the open
+file as Linux does (wineserver holds one descriptor per NT sync object). What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -139,7 +143,7 @@ exists today:
 
 Every change must pass:
 
-- **801 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **808 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA and RFC vectors for ChaCha20, BLAKE2b and Argon2id.
 - **63/63 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
@@ -219,7 +223,7 @@ cargo xtask repro                   # two release builds at different paths must
                                     # writes the digests and the PCR 8 value to publish
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.3.2 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.3.3 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
