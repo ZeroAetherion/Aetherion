@@ -121,7 +121,7 @@ pub const SITES: &[Site] = &[
     // Ring-3 test program in rodata.
     Site {
         file: "paging.rs",
-        code: "unsafe { core::slice::from_raw_parts(l.text_start as *const u8, len) }",
+        code: "let bytes = unsafe { core::slice::from_raw_parts(l.text_start as *const u8, len) };",
         view: View::Ram,
     },
     Site {

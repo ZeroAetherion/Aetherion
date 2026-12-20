@@ -141,6 +141,7 @@ fn kmain(boot: &'static BootInfo) -> ! {
     ipc::init();
     usb::init();
     attest::init();
+    linux::stir_random();
     storage::init();
     data::init();
     gpu::init();

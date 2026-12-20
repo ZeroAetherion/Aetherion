@@ -239,8 +239,8 @@ and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 - [LICENSING.md](LICENSING.md): the license split and the boundary exception.
 - [docs/reproducible-builds.md](docs/reproducible-builds.md): reproducible builds, `cargo xtask
   repro`, and how a verifier computes the expected PCR 8.
-- [docs/design/kaslr-pcr8.md](docs/design/kaslr-pcr8.md): how KASLR could coexist with a
-  publishable PCR 8 (proposal), and the kernel-pointer audit.
+- [docs/design/kaslr-pcr8.md](docs/design/kaslr-pcr8.md): KASLR with a publishable PCR 8
+  (implemented: Option A), user-space ASLR, and the kernel-pointer audit.
 - [CLAUDE.md](CLAUDE.md): the complete, binding engineering rules (the source of truth for the
   documents above).
 

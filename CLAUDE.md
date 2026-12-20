@@ -58,7 +58,9 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `trap::on_trap` policy) within the IST stack (`stack::IST_STACK_PAGES`). Large working sets go
   on the heap or are produced where they are used (`BootInfo` is filled in place in its static
   slot; ML-KEM's encryption derives t and e1 row by row). Indirect calls (beyond the reviewed
-  `HINTS` in `xtask/src/stack.rs`) and recursion are reported as unbounded, not failed.
+  `HINTS` in `xtask/src/stack.rs`) and recursion are reported as unbounded, not failed. The kernel
+  is PIC: calls through the GOT are resolved from read-only `PT_LOAD` bytes, and a
+  `movslq (table,index,4)` + `add` + `jmp *reg` sequence is a jump table, not an indirect call.
 - `entry_point!` (which uses `allow_internal_unsafe`) is the one sanctioned way for
   the kernel to register its entry; do not add other `allow_internal_unsafe` macros
   without an explicit design decision.
@@ -339,7 +341,10 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
   `SEV_STATUS` MSR (only when CPUID reports SEV) and enables nothing; `cpu::protections()` reads
   CR4.SMEP/SMAP + EFER.NXE. `paging::audit_kernel_wx()` walks the live kernel half under `VM`
   (read-only, allocation-free) counting W+X and USER leaves; `paging::kernel_image()` is a
-  `'static` view of text..rodata_end (never writable, so never aliased by a writer). Keep these
+  `KernelImage`: the `'static` view of text..rodata_end (never writable, so never aliased by a
+  writer; the one reference site), its link-time start and bounds, the KASLR slide and the
+  `.rela.dyn` table as a safe subslice of that view. `paging::kernel_slide()` is for trap and panic
+  dumps only: never print, log, quote or measure the slide anywhere else. Keep these
   read-only: no safe API may write a PCR-relevant register, MSR or page-table entry here.
 - **Machine power (`frame::power`, mechanism only).** Safe code chooses only the transition
   (`reset`, `power_off(slp_typ_a, slp_typ_b)`, `halt_all`) and the 3-bit S5 sleep types, never a
@@ -376,8 +381,24 @@ Booted exclusively by **Limine (base revision 3) on UEFI**.
 - Ring 0 is **64-bit long mode only**, entered via **UEFI + Limine Boot Protocol**.
 - **No** legacy BIOS, MBR, El Torito BIOS image, `limine bios-install`, real/protected
   mode, multiboot, or any 32-bit Ring-0 code. The ISO is UEFI-only.
-- Kernel is an ELF64 higher-half executable at `0xffffffff80000000`
-  (`code-model=kernel`, `relocation-model=static`); `xtask` rejects anything else.
+- Kernel is an ELF64 higher-half **static PIE** linked at `0xffffffff80000000`
+  (`code-model=kernel`, `relocation-model=pie`, `-pie --apply-dynamic-relocs -z text`); `xtask`
+  rejects anything else (`repro::verify_kernel`: `ET_DYN`, that link base, one `.rela.dyn` named
+  by `PT_DYNAMIC` and lying in `__rela_start..__rela_end` inside rodata, only sorted
+  `R_X86_64_RELATIVE` entries whose slots hold their addends, none in text).
+- **KASLR (Option A of docs/design/kaslr-pcr8.md).** `boot/limine.conf` sets `kaslr: yes`: Limine
+  loads the image at a random page-aligned slide below 1 GiB (18 bits, its RDSEED/RDRAND + TSC
+  generator) and applies the relocations. `init_kernel_space` refuses a slide that is not page
+  aligned, leaves the top 2 GiB or disagrees with Limine's Executable Address response
+  (`paging::slide_ok`). **PCR 8 does not depend on the slide:** `attest::init` measures
+  `ophanim_attest::pcr::LoadedImage::digest`, which hashes every relocation slot in
+  `__text_start..__rodata_end` as `loaded - slide` and refuses (the kernel panics, nothing is
+  extended) a table that is malformed, unsorted, not all `RELATIVE`, or a slot whose normalized
+  value is not its addend; the relocation table is itself in the measured range. The result is the
+  ELF's file bytes, so `repro`'s published PCR 8 holds on every boot. Keep `.rela.dyn`, `.dynamic`
+  and `.data.rel.ro` inside `__rodata_end`; never add a relocation type, a second table or a text
+  relocation; never write the slide anywhere but the fatal trap dump's `kernel offset` line (the
+  resumable `#BP` line prints RIP as `kernel+offset`).
 - CPU tables (frame-owned, loaded in `_start` before anything else can fault):
   GDT (Linux's user selectors, PUI-41) `null | kcode 0x08 | kdata 0x10 | - | ucode32 0x23 |
   udata 0x2b | ucode64 0x33 | - | TSS 0x40 (2 slots) | LDT 0x50 (2 slots) | TLS 0x63 0x6b 0x73`
@@ -895,7 +916,8 @@ crates/virtue-linux     safe Linux x86-64 personality (host-tested): ELF64 loade
                         as a job, `Passphrase` wiped on drop, kind-14 EXECUTE, `data_locked`), logs.rs
                         (/dev/aetherion-logs: the boot stick's record files,
                         in place only, Object::Logs-gated jobs), tests_data.rs (`/data`: routing,
-                        EXDEV, DATA_OBJ, kind 14, Landlock), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
+                        EXDEV, DATA_OBJ, kind 14, Landlock), aslr.rs (per-exec `Layout`: PIE / interpreter /
+                        mmap / stack / brk randomization, `Layout::FIXED`, `ADDR_NO_RANDOMIZE`), sysfs.rs (/sys hardware inventory + /proc/cpuinfo: Inventory,
                         CPUID decoding with Ring-3-unusable flags masked); Linux<S>::syscall is the
                         dispatcher, Host is the kernel side
 crates/dominion-npu     safe unified accelerator scheduler (host-tested): device-agnostic Accelerator trait
@@ -923,7 +945,8 @@ crates/cherub-crypto    safe no_std crypto, zero dependencies (host-tested, Open
                         fallible memory (`Error::Memory`, never a panic), a `between` callback after every
                         segment, memory + intermediates wiped), all integer-only (no SSE: kernel-usable)
 crates/ophanim-attest   safe attestation (host-tested): pcr.rs = software PCR bank (SHA-256, PCRs 8-11) +
-                        measurement log (IMA-style templates, PCL1 encoding, replay); quote.rs = PCQ1 quotes
+                        measurement log (IMA-style templates, PCL1 encoding, replay) + `LoadedImage` (the
+                        relocation-normalized digest of a slid kernel image: KASLR's PCR 8, `RelocError`); quote.rs = PCQ1 quotes
                         (nonce, boot id, AK fingerprint, PCRs + digest, log length/digest, SecurityState, TSC,
                         session claim, optional ML-KEM ciphertext) signed with ML-DSA-65, verify order
                         WrongKey/BadSignature/WrongNonce/Inconsistent; hid.rs = PHB1 signed input batches
@@ -1144,7 +1167,8 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         free blocks, fstatfs, /proc's magic (src/statfs.rs, safe; `sys::statfs`),
                         `procself` (PUI-49): /proc/self, exe, cwd links to lstat, realpath of
                         /proc/self/exe, a bare-name PATH launch finding itself (src/procself.rs,
-                        safe), `privmap` (PUI-50): MAP_PRIVATE file mappings over the file's
+                        safe), `aslr`: execve's randomized layouts and ADDR_NO_RANDOMIZE
+                        (src/aslr.rs, safe; `sys::personality`, `sys::brk_now`), `privmap` (PUI-50): MAP_PRIVATE file mappings over the file's
                         page cache: privprobe's six cases (named / unlinked, r-- / rw-, changed
                         through MAP_SHARED or pwrite, a forked or SCM_RIGHTS-fed client), copy on
                         write, mprotect to writable, growth, fork (src/privmap.rs, safe;
@@ -1168,13 +1192,15 @@ xtask                   host build runner (std + workspace cherub-fs, cherub-cry
                         its records back (`log_records`) (host-tested, including an independent FAT reader);
                         frame_refs.rs = the seraph-frame reference allowlist + its unsafe-block scanner
                         (check-unsafe); stack.rs = stack-check (`-Z emit-stack-sizes` + `-Z build-std` build in
-                        target/stack-check, own ELF parser for .stack_sizes / .symtab / read-only GOT slots,
-                        call graph from llvm-objdump, Tarjan SCCs, IST roots) (host-tested); repro.rs =
+                        target/stack-check, own ELF parser for .stack_sizes / .symtab / GOT slots in
+                        read-only PT_LOAD segments, call graph from llvm-objdump incl. PIC jump tables,
+                        Tarjan SCCs, IST roots) (host-tested); repro.rs =
                         reproducible builds: `--remap-path-prefix` flags for every kernel build,
                         SOURCE_DATE_EPOCH, the kernel image (`__text_start..__rodata_end` from the
-                        PT_LOAD bytes) and its PCR 8 (`ophanim_attest::pcr::kernel_pcr`), `repro`
+                        PT_LOAD bytes at the link base) and its PCR 8 (`ophanim_attest::pcr::kernel_pcr`),
+                        `verify_kernel` (the static-PIE checks of rule 3), `repro`
 docs/reproducible-builds.md  what makes builds reproducible, `repro`'s MANIFEST, computing PCR 8 as a verifier
-docs/design/kaslr-pcr8.md    KASLR vs. a publishable PCR 8 (proposal) + the v4.1 kernel-pointer audit
+docs/design/kaslr-pcr8.md    KASLR with a publishable PCR 8 (Option A, implemented), user-space ASLR, the kernel-pointer audit
 boot/limine.conf        Limine config (copied into the ISO and the USB image)
 scripts/hw-probe-*      read-only ground-truth collectors for bare-metal bring-up (Windows PowerShell: raw ACPI via
                         GetSystemFirmwareTable, PnP + adapter settings; Linux live USB: tables, config space, lspci,
@@ -1294,7 +1320,12 @@ cargo xtask test               # host unit tests (descriptors, paging, heap, cap
                                # (3/4-byte boot, report IDs, 12/16-bit axes, a combo interface, boot
                                # fallback), HID report descriptors + Consumer
                                # keys (fixtures written from the HID spec's layouts) + fuzzing, GOP simpledrm blits, FADT reset /
-                               # PM1 blocks + DSDT `\_S5_`, the hand-assembled dynamic pair)
+                               # PM1 blocks + DSDT `\_S5_`, the hand-assembled dynamic pair,
+                               # KASLR: the relocation-normalized PCR 8 over 2000 slides, wrongly relocated /
+                               # patched images and malformed tables refused, `slide_ok`, the log scan;
+                               # user ASLR: 200 execs' layouts (alignment, windows, no overlap, below
+                               # TASK_SIZE_MAX, entropy), ADDR_NO_RANDOMIZE, MAP_32BIT, checkpoint restore /
+                               # fork at exact addresses)
 cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--list for cases);
                                # smp/smp-4level/smp-topology (-smp 4/8, SMT), xapic (-smp 4 with
                                # -cpu ...,-x2apic: xAPIC MMIO page claimed, xAPIC timer on every CPU, IPIs +
@@ -1406,7 +1437,16 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # 1024 / 524288 set and inherited, > 2048 descriptors in one process,
                                # EMFILE at the soft limit, MSG_CTRUNC into a full table, 18 /proc/self/fd
                                # links resolving; no description, socket or NT sync object left; the
+                               # third leaving every count as the second); `nt-test aslr` 3 runs (five
+                               # images of one static PIE: five PIE bases, mmap bases and stacks, the heap
+                               # at a varying distance, all below 2^47 - 4096; MAP_32BIT in [1, 2) GiB;
+                               # ADDR_NO_RANDOMIZE: two execve with one layout, the PIE at DYN_BASE; the
                                # third leaving every count as the second); 240 s limit),
+                               # kaslr (the same image booted twice, a third time if both slides are
+                               # equal: page-aligned slides below 2^31, at least two different, every
+                               # boot's PCR 8 = the ELF's; in the kernel: the normalized digest is the
+                               # booted PCR 8, raw and normalized differ iff the slide is not 0, a wrong
+                               # slide is Misapplied, W^X audit 0 / 0),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1577,8 +1617,12 @@ target's rustflags, never replacing them); the ISO's staged files and xorriso ge
 deterministic by construction; `AETHERION_COMMIT` in the environment overrides git. Never add a
 build time, host name or absolute path to the kernel or an image. **The console prints no kernel
 virtual address** outside trap/panic dumps (no HHDM offset, GDT/IDT base, heap or window address):
-under KASLR it would give the slide away (docs/design/kaslr-pcr8.md); physical device and RAM
-addresses are fine.
+under KASLR it would give the slide away (docs/design/kaslr-pcr8.md), and the console's lines
+reach Ring 3 through `/dev/kmsg`; physical device and RAM addresses are fine. xtask enforces it:
+every finishing self-test's log (second boots included) fails on a 16-digit hexadecimal number at
+or above `0xffff800000000000` (`kernel_address`; all ones is a mask; a self-test build's own
+`selftest: ...` lines are left out), and every second boot's
+PCR 8 is checked against the ELF's like the first's.
 Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-reboot.log`; disk images
 `<case>.img`). QEMU exit codes: 33 finished,
 35 trap dumped, 37 panic, 0 = VM reset (triple fault).
@@ -1743,8 +1787,10 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `WEXITED|WSTOPPED|WCONTINUED`, an unknown id type `EINVAL`; no pidfds (`pidfd_open` is `ENOSYS`), so
   `P_PIDFD` is `EBADF`; no matching child `ECHILD`. `rusage` (5th argument) as `wait4`'s.
 - **Dynamic programs** (`linux-abi/elf.rs`, `jobs.rs` `load`): static, static-pie, PIE and
-  `ET_EXEC` programs with or without `PT_INTERP`. A PIE loads at `DYN_BASE` (0x5555_5555_0000), its
-  interpreter at `INTERP_BASE` (0x7f00_0000_0000), each with strict W^X and no overlap; an
+  `ET_EXEC` programs with or without `PT_INTERP`. A PIE loads in the window from `DYN_BASE`
+  (0x5555_5555_0000), its interpreter in the one from `INTERP_LOW` (0x7d00_0000_0000), at the
+  bases the exec's `aslr::Layout` gives (next bullet; exactly `DYN_BASE` / `INTERP_BASE`
+  0x7f00_0000_0000 without randomization), each with strict W^X and no overlap; an
   interpreter must be `ET_DYN` without its own `PT_INTERP`, and the whole load (both images,
   measured into PCR 9) is one job. The auxv carries AT_PHDR/PHENT/PHNUM of the *program*, AT_BASE
   (the interpreter's base, 0 without one), AT_ENTRY (the program's entry; execution starts at the
@@ -1753,11 +1799,34 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   (hand-assembled in `xtask/src/dynelf.rs`; the same pair runs on a host Linux kernel) and a **real
   musl dynamic program**: `/bin/musl-dyn` (`user/musl-dyn`, safe std Rust linked against the host's
   musl `libc.so`, `DT_NEEDED libc.so`) with that `libc.so` as `/lib/ld-musl-x86_64.so.1`. The
-  linux self-test runs it three times: loaded at `DYN_BASE` / `INTERP_BASE`, TLS in nine threads, a
+  linux self-test runs it three times: loaded in the PIE and interpreter windows, TLS in nine threads, a
   `catch_unwind` (LLVM libunwind through ld-musl's `dl_iterate_phdr`), files, a dynamic child, and
   **ld-musl run as the program** (`/lib/ld-musl-x86_64.so.1 /bin/musl-dyn child`: the kernel maps
   only the loader, which `mmap`s the program's segments itself, as it loads every shared library).
   ld-musl's startup `membarrier(REGISTER_PRIVATE_EXPEDITED)` registers (see the memory-calls bullet).
+- **User ASLR** (`linux-abi/aslr.rs`, `jobs.rs` `load`; design and entropy table in
+  docs/design/kaslr-pcr8.md): every program load (`execve`, kernel spawns) draws 48 bytes from
+  `Host::random` and builds a `Layout`: PIE base `DYN_BASE` + 28 bits of pages (aligned to the
+  image's largest `p_align`), interpreter `INTERP_LOW` + 28 bits, stack top `USER_TOP` - 22 bits of
+  pages, the initial stack image up to 8 KiB lower (16-byte steps), the top-down `mmap` base
+  (`Mm::mmap_top`) = stack top - 8 MiB - 1 GiB - 28 bits of pages, `brk` up to 32 MiB past the
+  image (`Mm::push_brk`). The windows are disjoint (const assertions) and nothing reaches the
+  reserved top page; `ET_EXEC` loads where it was linked. `Layout::FIXED` is the old layout
+  (`Linux::aslr = false`: host tests that assert addresses; a process whose persona has
+  `ADDR_NO_RANDOMIZE`). The kernel's `Host::random` (`linux::random`) is the kernel CSPRNG: a
+  `cherub-crypto` `Drbg` behind the leaf spinlock `RNG`, seeded from RDRAND + TSC jitter
+  (`EntropyPool`), stirred from the attestation DRBG after `attest::init` (`linux::stir_random`,
+  `ATTEST` taken with nothing else held) and reseeded with RDRAND + TSC before every output; never
+  call `attest` from `random` itself (it runs in jobs and under other sleeping mutexes).
+  `personality` (135): `0xffffffff` asks, `PER_LINUX` with or without `ADDR_NO_RANDOMIZE`
+  (0x0040000) is set, anything else `EINVAL`; per process (`Proc::persona`), inherited by `fork`,
+  kept by `execve`, in checkpoints. `/proc/sys/kernel/randomize_va_space` reads 2 (0 with
+  `Linux::aslr` off). `MAP_32BIT` (ignored with a fixed address): the lowest free range in
+  [1 GiB, 2 GiB) (`Mm::find_low`), else `ENOMEM`; WoW64's fixed low mappings are outside every
+  randomized window. Checkpoints restore every area at its saved address and carry `mmap_top` and
+  the persona (personality `STATE_VERSION` 7): a restore or fork-from-checkpoint never draws a
+  layout. Tests must not assume an address: compare against the windows, or set
+  `ADDR_NO_RANDOMIZE` / `aslr = false`.
   The personality's user half ends at `elf::USER_TOP` = 2^47 - 4096 (Linux's `TASK_SIZE_MAX`, the
   frame's reserved top page; the stack top `mm::STACK_TOP` is the same): a fixed `mmap` or an
   `mprotect` reaching it -> `ENOMEM`, a hint there lands below, `ARCH_SET_FS/GS` at or above it ->
@@ -2487,8 +2556,9 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   - While a shim is on trial the process is **sandboxed**: a fault it does not handle (one that
     would kill) or an exit request freezes and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
     Leaving the sandbox thaws a contained process (a held exit then completes).
-  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 6; 3 added MDWE and the
-    `membarrier` registrations, 4 the pending signals, 5 `no_new_privs`, 6 `RLIMIT_NOFILE`: imports, allocations,
+  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 7; 3 added MDWE and the
+    `membarrier` registrations, 4 the pending signals, 5 `no_new_privs`, 6 `RLIMIT_NOFILE`, 7 the
+    `mmap` base and the persona: imports, allocations,
     handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process
     shim bindings: a rewind drops the trial shim. `Linux::win32_residue()` must be `(0, 0)`
     once every process is gone.

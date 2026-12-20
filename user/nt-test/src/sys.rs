@@ -59,6 +59,8 @@ mod nr {
     pub const SETRLIMIT: u64 = 160;
     pub const DUP3: u64 = 292;
     pub const PRLIMIT64: u64 = 302;
+    pub const BRK: u64 = 12;
+    pub const PERSONALITY: u64 = 135;
 }
 
 /// One raw system call. Private: every caller in this module passes only
@@ -1217,6 +1219,16 @@ pub fn fault_inside_handler() {
 /// the kernel must end the process with SIGSEGV, never resume there.
 pub fn resume_at_user_end() {
     FAULT_TOP.store(1, Ordering::Release);
+}
+
+/// `personality(persona)`: the previous persona (`0xffff_ffff` only asks).
+pub fn personality(persona: u64) -> Result<u64, Errno> {
+    ret(raw(nr::PERSONALITY, [persona, 0, 0, 0, 0, 0]))
+}
+
+/// `brk(0)`: the current end of the heap (nothing changes).
+pub fn brk_now() -> u64 {
+    raw(nr::BRK, [0; 6]) as u64
 }
 
 /// `mmap(addr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | flags)`: the

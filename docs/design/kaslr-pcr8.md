@@ -1,11 +1,12 @@
 # Design note: KASLR and a reproducible PCR 8
 
-Status: **proposal, not implemented.** Today the kernel is linked and loaded at a fixed address
-(`0xffffffff80000000`, `relocation-model=static`; CLAUDE.md rule 3: xtask rejects anything else).
-This note describes how a randomized kernel placement could coexist with the reproducible,
-publishable PCR 8 value that `cargo xtask repro` produces (see
-[reproducible-builds.md](../reproducible-builds.md)). It ends with the results of the
-kernel-pointer audit, which KASLR depends on.
+Status: **implemented (Option A), together with user-space ASLR.** The kernel is a static PIE
+linked at `0xffffffff80000000` and loaded by Limine at a random page-aligned slide (`kaslr: yes`);
+PCR 8 is measured over the relocation-normalized image and is the same value on every boot, the one
+`cargo xtask repro` publishes (see [reproducible-builds.md](../reproducible-builds.md)). The
+section [As implemented](#as-implemented) says where each piece lives and where it differs from
+the proposal below; [User-space ASLR](#user-space-aslr) describes the Ring-3 side. The note ends
+with the kernel-pointer audit, which KASLR depends on.
 
 ## The conflict
 
@@ -48,6 +49,8 @@ needs no build change, no loader support and no change to measured boot. It is a
 step on its own, and it complements A.
 
 ## Option A in detail
+
+(The proposal as it was decided. What was built: [As implemented](#as-implemented).)
 
 Build:
 - `relocation-model=pie` (the default for `x86_64-unknown-none` is static-PIE with
@@ -95,6 +98,109 @@ different slides, the same PCR 8 both times, and that value equal to xtask's fro
 the existing `check_selftest` comparison already does. Host tests cover the normalizer: slots
 across page boundaries, an unsorted table, a slot outside the image, a non-`RELATIVE` type.
 
+## As implemented
+
+Build:
+- `.cargo/config.toml`: `relocation-model=pie` (`code-model=kernel` kept). `aetherion-kernel/build.rs`
+  links `-pie --apply-dynamic-relocs -z text -z norelro`. `linker.ld` puts `.data.rel.ro` into
+  `.rodata`, then `.rela.dyn` (between `__rela_start` and `__rela_end`), `.dynamic` (with a
+  `PT_DYNAMIC` header), `.dynsym`, `.dynstr` and the hash sections, all before `__rodata_end`: the
+  relocation table and everything a loader reads are measured, and read-only once Aetherion's own
+  tables are live. The GOT stays in rodata (r--) as before.
+- `xtask` (`repro::verify_kernel`, run by every `build`): `ET_DYN`; linked at
+  `0xffffffff80000000`; the section symbols in order; the entry inside text; `PT_DYNAMIC`'s
+  `DT_RELA` / `DT_RELASZ` / `DT_RELAENT` naming exactly `__rela_start..__rela_end` and no second
+  table (`DT_REL`, `DT_JMPREL`, `DT_RELR`); the table non-empty and accepted by the same normalizer
+  the kernel runs (`LoadedImage { slide: 0 }.digest()` must equal SHA-256 of the file's image: only
+  `R_X86_64_RELATIVE` with symbol 0, sorted, non-overlapping, inside the image, every slot holding
+  its addend); no relocation in text.
+- `boot/limine.conf`: `kaslr: yes`. Limine draws the slide from its own generator (seeded from
+  RDSEED / RDRAND where the CPU has them, and the TSC) as `rand32 & 0x3ffff000`: page aligned,
+  below 1 GiB, 18 bits. With no hardware entropy the slide is still applied but is weaker; a slide
+  of 0 is valid.
+
+Boot (frame, mechanism only; no new `unsafe` site):
+- `paging::KERNEL_LINK_BASE`, `paging::kernel_slide()` (= loaded `__kernel_start` minus the link
+  base) and `paging::slide_ok`. `init_kernel_space` refuses a slide that is not page aligned, that
+  takes the image out of the top 2 GiB, or that disagrees with Limine's Executable Address response
+  (`boot::limine::executable_virtual_base`).
+- `paging::kernel_image()` returns a `KernelImage`: the `'static` text+rodata view (the one
+  allowlisted reference site, as before), its link-time start and bounds, the slide, and the
+  relocation table as a **safe subslice of that view** (the proposal's separate
+  `kernel_relocations()` view was not needed).
+
+Measurement (safe code): `ophanim_attest::pcr::LoadedImage::digest` streams SHA-256 over the view,
+feeding each measured relocation slot as `loaded - slide`. It refuses (`RelocError`) a table that is
+not a whole number of entries, a non-`RELATIVE` type, an unsorted or overlapping slot, a slot
+outside the image or straddling the measured range, and a slot whose normalized value is not its
+addend (`Misapplied`: a wrongly relocated or patched image). `attest::init` panics ("kernel image
+cannot be measured") rather than extend PCR 8 with anything else. The slide is never logged,
+quoted or measured. `kernel_pcr` (the verifier's function over the ELF bytes) is unchanged, and so
+is the published value.
+
+Diagnostics: the fatal trap dump prints `kernel offset <slide> from 0xffffffff80000000` once (as
+Linux's `Kernel Offset:`), after the raw registers, when the machine stops. The resumable `#BP`
+line prints RIP as an offset into the image (`kernel+0x...`). Nothing else prints a kernel virtual
+address.
+
+Tests:
+- Host (`ophanim-attest`): the normalized digest of one image relocated at 2000 slides is always
+  the ELF's; a wrong slide, one flipped slot bit and a patched byte are refused or change the
+  digest; malformed tables; slots at page edges; an empty table.
+- Host (`seraph-frame`, `xtask`): `slide_ok`; the self-test log scan.
+- `cargo xtask selftest kaslr`: the same image booted twice (a third time if the two slides are
+  equal). The kernel checks the slide, that the table has entries in the measured range, that the
+  normalized digest is the booted PCR 8, that raw and normalized digests differ exactly when the
+  slide is not 0, that a wrong slide is `Misapplied`, and that the W^X audit is still 0 W+X / 0 USER.
+  xtask requires page-aligned slides below 2^31, at least two different ones, and every boot's
+  PCR 8 equal to the one it computes from the ELF. (The slide is printed in this self-test build
+  only.)
+- **Every** finishing self-test's log is scanned for a 16-digit hexadecimal number in the kernel
+  half (`check_selftest` / `kernel_address`; `selftest: ...` lines, which only self-test builds
+  print and some of which show mappings on purpose, are left out); every second boot's PCR 8 is compared with the ELF's
+  as the first boot's already was.
+- `cargo xtask stack-check` reads the PIC build: GOT slots through read-only `PT_LOAD` segments,
+  and `movslq (table,index,4); add; jmp *reg` recognized as a jump table rather than an unbounded
+  indirect call.
+
+## User-space ASLR
+
+`virtue-linux` (`aslr.rs`): every `execve` (and kernel-started program) draws 48 bytes from the
+kernel CSPRNG and builds a `Layout`, Linux's 47-bit one:
+
+| What | Where | Entropy |
+|---|---|---|
+| PIE / static-PIE base | `DYN_BASE` (0x5555_5555_0000) + r pages, aligned to the image's largest `p_align` | 28 bits |
+| `PT_INTERP` interpreter | `INTERP_LOW` (0x7d00_0000_0000) + r pages | 28 bits |
+| Stack top | `USER_TOP` (2^47 - 4096) - r pages | 22 bits |
+| Initial stack image | up to 8 KiB below the stack top, in 16-byte steps | 9 bits |
+| `mmap` base (top-down) | stack top - 8 MiB - 1 GiB - r pages | 28 bits |
+| `brk` start | image end + r pages, below 32 MiB | 13 bits |
+
+The windows are disjoint by construction (const assertions), nothing reaches the reserved top
+page, and `ET_EXEC` programs load where they were linked. The kernel CSPRNG (`linux::random`) is a
+`cherub-crypto` `Drbg` (SHAKE256, ratcheting) seeded from RDRAND and TSC jitter through an
+`EntropyPool`, stirred with the attestation DRBG (TPM `GetRandom` when there is a TPM) and reseeded
+with a fresh RDRAND word and the TSC before every output; it also feeds `AT_RANDOM` and `getrandom`.
+
+- `personality(2)` (135): `0xffffffff` asks; `PER_LINUX` with or without `ADDR_NO_RANDOMIZE`
+  (0x0040000) is accepted, anything else `EINVAL`. The persona is per process, inherited by
+  `fork`, kept by `execve`, and with `ADDR_NO_RANDOMIZE` the next `execve` gets the fixed layout
+  (`Layout::FIXED`: `DYN_BASE`, `INTERP_BASE`, `MMAP_TOP`, `STACK_TOP`).
+  `/proc/sys/kernel/randomize_va_space` reads 2.
+- `MAP_32BIT`: the lowest free range in [1 GiB, 2 GiB), `ENOMEM` when there is none, ignored with
+  a fixed address (as Linux). Fixed low mappings (WoW64's code below 4 GiB, `0x7ffe0000`) are
+  never in a randomized window.
+- Checkpoints carry the layout instead of drawing one: areas and pages at their saved addresses,
+  the `mmap` base and the persona in the process state (personality `STATE_VERSION` 7). Restore
+  and fork-from-checkpoint reproduce every address exactly.
+- Tests: host tests (200 `execve`s: alignment, windows, no overlap, below `TASK_SIZE_MAX`, more
+  than 190 distinct values of each base; `ADDR_NO_RANDOMIZE`; `MAP_32BIT`; checkpoint restore and
+  fork at exact addresses, tampered `mmap` base or persona refused) and `nt-test aslr` in the
+  `compat` self-tests (3 runs, zero leaks): five images of one static PIE see five PIE bases, `mmap`
+  bases and stacks; `ADDR_NO_RANDOMIZE` gives two identical ones. `musl-dyn` checks that a real
+  dynamic PIE and ld-musl land in their windows.
+
 ## What KASLR is worth here
 
 KASLR is defence in depth, not a boundary. Two things limit it on Aetherion:
@@ -104,14 +210,15 @@ KASLR is defence in depth, not a boundary. Two things limit it on Aetherion:
   prefetch side channel) can find the image from Ring 3. Moving the kernel half out of user roots
   costs a CR3 switch per entry, and the design would have to weigh that against the gaming
   workloads first.
-- **Entropy.** `code-model=kernel` confines the image to the top 2 GiB. With 2 MiB alignment that
-  is about 10 bits. Option D's data regions have much more room (whole 512 GiB slots).
+- **Entropy.** `code-model=kernel` confines the image to the top 2 GiB. Limine slides by pages
+  within 1 GiB: 18 bits (the image is mapped with 4 KiB pages, so no 2 MiB alignment is needed).
+  Option D's data regions have much more room (whole 512 GiB slots); D is not implemented.
 
 The boundaries that matter are the ones already enforced: unsafe confined to `seraph-frame`, W^X
 by construction, SMEP/SMAP/UMIP/NX, IOMMU default deny, and capabilities. KASLR only raises the
 cost of an exploit that already has a memory-corruption primitive.
 
-## Kernel-pointer audit (v4.1)
+## Kernel-pointer audit (v4.1, revisited with KASLR)
 
 KASLR is worthless if a kernel address reaches a place the attacker can read. The audit covered
 every Ring-3-visible surface, the logs, and the CPU itself.
@@ -120,14 +227,16 @@ every Ring-3-visible surface, the logs, and the CPU itself.
 |---|---|
 | `/proc` (`cpuinfo`, `meminfo`, `stat`, `uptime`, `loadavg`, `version`, `mounts`, `filesystems`; per-pid `cmdline`, `comm`, `maps`, `stat`, `status`, `fd/*`, `exe`, `cwd`) | No kernel address. `/proc/<pid>/stat` reports `startcode`, `endcode`, `startstack`, `kstkesp`, `kstkeip` and `wchan` as 0. `maps` lists the process's own VMAs. `fd` links are paths, `pipe:[n]`, `anon_inode:[...]` and `memfd:` names, with counters for ids. `status`'s `Agent:` is an agent id. |
 | `/sys` (cpu topology and caches, PCI functions, NVMe, DRM, net, input) | No kernel address. PCI nodes have ids, class and revision, and no `resource` (BAR) files. The NVMe serial is gated to writers. |
-| dmesg / logs | No Ring-3 path to the kernel log: there is no `syslog(2)`, `/dev/kmsg` or `/proc/kmsg`; `/dev/console` reads keyboard input; `/dev/aetherion-logs` holds only what Ring 3 wrote. The console (serial + screen) printed three kernel addresses, the HHDM offset and the GDT and IDT bases: **removed** in v4.1. Device MMIO and physical RAM addresses stay on the console (physical layout, not the image). Trap and panic dumps still print raw registers, which crash triage needs: with KASLR they should print the slide once, as Linux's `Kernel Offset:` line does. |
+| dmesg / logs | Since v4.2 the console's lines reach Ring 3 through `/dev/kmsg` and `syslog(2)` (READ on `Object::KernelLog`, writers only), so **the console itself must hold no kernel address**. The three it printed (the HHDM offset, the GDT and IDT bases) were removed in v4.1; with KASLR every finishing self-test's log is scanned for one (see above), and the resumable `#BP` line prints an image offset. Device MMIO and physical RAM addresses stay (physical layout, not the image). Fatal trap and panic dumps print raw registers and the `kernel offset` line: the machine stops there, so no Ring-3 reader runs afterwards. `/dev/console` reads keyboard input; `/dev/aetherion-logs` holds only what Ring 3 wrote. |
 | `/dev/aetherion-bus` | Kernel intents answer `i64` values (milliseconds since boot, liveness). Events carry agent ids and intent names. `PR_AETHERION_CAPS LIST` returns capability handles (`slot << 32 \| generation`), which are names, not pointers. |
 | `/dev/dri` | `MAP_DUMB` offsets are `buffer id * stride` (fake offsets). Every other ioctl reply holds object ids. Dumb buffers are zeroed shared memory. |
 | Lanes (`/dev/nvme-lane`, GPU, `/dev/aetherion-net`) | SQEs and CQEs carry slot indices and data-area offsets, never IOVAs or physical addresses. Receive slots are zeroed before every re-post. |
 | `/dev/aetherion-attest`, quotes, measurement log | PCR values, digests, nonces, a boot id, the TSC, counts and invariant statements: no addresses. |
 | `/dev/ntsync`, `/dev/input`, ptys, AF_UNIX, eventfd/timerfd, epoll, memfd | Object state and counters only. |
 | Signal frames | `REG_CR2` is the user's own fault address. GPRs and the FXSAVE image belong to the user context (the kernel never runs x87/SSE). Every field is written explicitly. |
-| auxv, initial stack | User addresses only (`AT_PHDR`, `AT_BASE`, `AT_ENTRY`), plus `AT_RANDOM` bytes. |
+| auxv, initial stack | User addresses only (`AT_PHDR`, `AT_BASE`, `AT_ENTRY`), plus `AT_RANDOM` bytes (the kernel CSPRNG's). |
+| `uname`, `/proc/version`, `sysinfo` | Names, the release string and counters: no address. |
+| Fault diagnostics | A Ring-3 fault is a signal (`si_addr`, `REG_CR2`: the user's own address) and a personality log line with the user RIP and address; a kernel-half address a program *chose* to touch is its own value. Ring-3 exceptions never reach the kernel trap dump. |
 | CPU instructions | **`SGDT`/`SIDT` returned the per-CPU GDT and IDT addresses (kernel image addresses) to any Ring-3 program.** Fixed in v4.1: `CR4.UMIP` is set wherever CPUID offers it (Zen 2 and later, the 9800X3D included), so `SGDT`/`SIDT`/`SLDT`/`SMSW`/`STR` raise #GP in Ring 3 (SIGSEGV in the Linux personality), checked by the `user` self-test. `RDGSBASE`/`RDFSBASE` stay disabled (`CR4.FSGSBASE` off), `SWAPGS` is privileged, and `RDTSCP`/`RDPID` reveal only a CPU number. |
 
 Follow-ups:
@@ -135,7 +244,8 @@ Follow-ups:
   for 64-bit processes with fixed dummy values, because Windows games under Wine (anti-VM and
   anti-debug checks) run them. Aetherion now delivers SIGSEGV instead. Emulating it means decoding
   the instruction's memory operand in the personality's fault path.
-- **User-space ASLR.** User layouts are fixed (`DYN_BASE`, `INTERP_BASE`, `STACK_TOP`). This is
-  separate from kernel pointers, but it belongs to the same hardening line.
+- **User-space ASLR.** Done: see [User-space ASLR](#user-space-aslr).
+- **Option D** (randomized kernel window, heap and stack slots) would add entropy for kernel data
+  without touching the image; not implemented.
 - **Prefetch/TLB side channels.** See above. They are inherent while the kernel half is mapped in
   every root.

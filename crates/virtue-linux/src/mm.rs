@@ -66,11 +66,14 @@ use crate::errno::{EACCES, EAGAIN, EEXIST, EFAULT, EINVAL, EIO, ENOMEM, EPERM, E
 
 /// Page size.
 pub const PAGE: u64 = 4096;
-/// Top of the main thread's stack (exclusive).
+/// Highest top of a main thread's stack (exclusive): a randomized process's
+/// stack ends up to 16 GiB below ([`crate::aslr::Layout`]).
 pub const STACK_TOP: u64 = crate::elf::USER_TOP;
 /// Stack area size (populated on demand).
 pub const STACK_SIZE: u64 = 8 << 20;
-/// `mmap` allocates downwards from here.
+/// `mmap` allocates downwards from here in a process without address
+/// randomization ([`crate::aslr::Layout::FIXED`]); a randomized one has its
+/// own top ([`Mm::mmap_top`]), never above this.
 pub const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - (1 << 30);
 /// Private pages one address space may hold (64 GiB, PUI-43): anonymous
 /// memory, heap, stack, written and parked pages. A bound on the
@@ -507,6 +510,9 @@ pub struct Mm<S: UserSpace> {
     retired: Vec<Arc<Backing>>,
     /// The fill the last [`EFILL`] asked for.
     want: Option<Box<FillReq>>,
+    /// `mmap` allocates downwards from here (randomized at `execve`, kept
+    /// by `fork` and by checkpoints).
+    mmap_top: u64,
     /// Start of the heap.
     pub brk_start: u64,
     /// Current program break.
@@ -572,6 +578,7 @@ impl<S: UserSpace> Mm<S> {
             failed: BTreeSet::new(),
             retired: Vec::new(),
             want: None,
+            mmap_top: MMAP_TOP,
             brk_start: 0,
             brk: 0,
             peak_pages: 0,
@@ -1228,10 +1235,51 @@ impl<S: UserSpace> Mm<S> {
         Ok(())
     }
 
+    /// Where `mmap` allocates downwards from.
+    pub fn mmap_top(&self) -> u64 {
+        self.mmap_top
+    }
+
+    /// Set where `mmap` allocates downwards from (the loader's randomized
+    /// top, a checkpoint's): page aligned, inside the user half and never
+    /// above [`MMAP_TOP`], else `EINVAL`.
+    pub fn set_mmap_top(&mut self, top: u64) -> Result<(), Errno> {
+        if !top.is_multiple_of(PAGE) || !(USER_BOTTOM..=MMAP_TOP).contains(&top) {
+            return Err(EINVAL);
+        }
+        self.mmap_top = top;
+        Ok(())
+    }
+
+    /// Start the heap `gap` bytes (page aligned) past where the image put
+    /// it (a randomized `brk` start).
+    pub fn push_brk(&mut self, gap: u64) {
+        self.brk_start += gap & !(PAGE - 1);
+        self.brk = self.brk_start;
+    }
+
+    /// A free range of `len` bytes in the low 2 GiB, lowest first from
+    /// 1 GiB (`MAP_32BIT`, as Linux places it).
+    pub fn find_low(&self, len: u64) -> Option<u64> {
+        const LOW: (u64, u64) = (0x4000_0000, 0x8000_0000);
+        let len = page_up(len);
+        let mut at = LOW.0;
+        for (&s, v) in self.vmas.range(..LOW.1) {
+            if v.end <= at {
+                continue;
+            }
+            if s >= at && s - at >= len {
+                break;
+            }
+            at = at.max(v.end);
+        }
+        (len != 0 && at.checked_add(len).is_some_and(|e| e <= LOW.1)).then_some(at)
+    }
+
     /// A free range of `len` bytes below the mmap top (highest first).
     fn find_free(&self, len: u64) -> Option<u64> {
-        let mut top = MMAP_TOP;
-        for (&s, v) in self.vmas.range(..MMAP_TOP).rev() {
+        let mut top = self.mmap_top;
+        for (&s, v) in self.vmas.range(..self.mmap_top).rev() {
             if v.end <= top && top - v.end >= len {
                 return Some(top - len);
             }
@@ -1277,7 +1325,7 @@ impl<S: UserSpace> Mm<S> {
         } else {
             let h = page_down(hint);
             match h.checked_add(len) {
-                Some(end) if h >= USER_BOTTOM && end <= MMAP_TOP && !self.overlaps(h, end) => h,
+                Some(end) if h >= USER_BOTTOM && end <= self.mmap_top && !self.overlaps(h, end) => h,
                 _ => self.find_free(len).ok_or(ENOMEM)?,
             }
         };
@@ -1629,7 +1677,7 @@ impl<S: UserSpace> Mm<S> {
     /// `brk`: move the break (growing maps lazily, shrinking frees);
     /// returns the (possibly unchanged) break.
     pub fn set_brk(&mut self, new: u64) -> u64 {
-        if new < self.brk_start || new >= MMAP_TOP {
+        if new < self.brk_start || new >= self.mmap_top {
             return self.brk;
         }
         let (old_end, new_end) = (page_up(self.brk), page_up(new));
@@ -2078,10 +2126,21 @@ impl<S: UserSpace> Mm<S> {
         Ok(())
     }
 
-    /// Create the main stack area and write `image` to its top.
-    pub fn load_stack(&mut self, image: &[u8]) -> Result<(), Errno> {
-        self.insert(STACK_TOP - STACK_SIZE, STACK_TOP, Prot::RW, VmaKind::Stack);
-        self.copy_out(STACK_TOP - image.len() as u64, image)
+    /// Create the main stack area ending at `top` (page aligned, at most
+    /// [`STACK_TOP`]) and write `image` so that it ends at `image_top`
+    /// (inside the area's top page or two: the randomized start of `rsp`).
+    pub fn load_stack(&mut self, top: u64, image_top: u64, image: &[u8]) -> Result<(), Errno> {
+        let len = image.len() as u64;
+        let ok = top.is_multiple_of(PAGE)
+            && (STACK_SIZE + USER_BOTTOM..=STACK_TOP).contains(&top)
+            && image_top <= top
+            && top - image_top + len <= STACK_SIZE
+            && !self.overlaps(top - STACK_SIZE, top);
+        if !ok {
+            return Err(ENOMEM);
+        }
+        self.insert(top - STACK_SIZE, top, Prot::RW, VmaKind::Stack);
+        self.copy_out(image_top - len, image)
     }
 
     /// A private copy of this memory in `space` (fork): areas, break, file
@@ -2107,6 +2166,7 @@ impl<S: UserSpace> Mm<S> {
         m.failed = self.failed.clone();
         m.brk_start = self.brk_start;
         m.brk = self.brk;
+        m.mmap_top = self.mmap_top;
         if let Err(e) = m.space.copy_ldt(&self.space) {
             m.release();
             return Err(e);
@@ -2252,15 +2312,19 @@ impl<S: UserSpace> Mm<S> {
 
     /// Memory rebuilt from a checkpoint: `areas` (start, end, prot, kind)
     /// in address order, page aligned, inside the user range, never W+X and
-    /// never device memory, then the heap bounds. Pages follow with
+    /// never device memory, then the heap bounds and the `mmap` top (the
+    /// layout the process was given at `execve`: a restored process keeps
+    /// allocating where the captured one did). Pages follow with
     /// [`restore_page`](Self::restore_page). On error nothing is kept.
     pub fn rebuild(
         space: S,
         areas: impl IntoIterator<Item = (u64, u64, Prot, VmaKind)>,
         brk_start: u64,
         brk: u64,
+        mmap_top: u64,
     ) -> Result<Self, Errno> {
         let mut m = Mm::new(space);
+        m.set_mmap_top(mmap_top)?;
         let mut last = USER_BOTTOM;
         for (start, end, prot, kind) in areas {
             let ok = start >= last

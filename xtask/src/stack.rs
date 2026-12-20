@@ -88,8 +88,16 @@ pub enum Insn {
     CallSlot(u64),
     JumpSlot(u64),
     JumpTable,
+    /// `movslq (base,index,4), reg`: the load of a position-independent
+    /// jump table's entry (a 32-bit offset from the table), which LLVM
+    /// follows with `addq base, reg; jmpq *reg`.
+    TableLoad(u64),
     CallIndirect,
     JumpIndirect,
+    /// `jmpq *%reg`: a jump table's dispatch shortly after a
+    /// [`TableLoad`](Insn::TableLoad) into the same register, otherwise an
+    /// indirect tail call. Registers are numbered by [`reg`].
+    JumpReg(u64),
     /// Stack growth of a push / `sub $N, %rsp` (estimates only).
     Grow(u64),
     Other,
@@ -128,12 +136,20 @@ pub fn parse_line(line: &str) -> Option<(u64, Insn)> {
                 Insn::JumpTable
             } else if is_call {
                 Insn::CallIndirect
+            } else if let Some(r) = op.strip_prefix("*%").and_then(reg) {
+                Insn::JumpReg(r)
             } else {
                 Insn::JumpIndirect
             }
         } else {
             Insn::Other
         }
+    } else if mnemonic == "movslq"
+        && op.starts_with('(')
+        && op.ends_with(",4),")
+        && let Some(r) = operands.get(1).and_then(|d| d.strip_prefix('%')).and_then(reg)
+    {
+        Insn::TableLoad(r)
     } else if matches!(mnemonic, "push" | "pushq" | "pushfq" | "pushf") {
         Insn::Grow(8)
     } else if matches!(mnemonic, "sub" | "subq") && op.ends_with(",") && operands.get(1) == Some(&"%rsp") {
@@ -142,6 +158,13 @@ pub fn parse_line(line: &str) -> Option<(u64, Insn)> {
         Insn::Other
     };
     Some((addr, insn))
+}
+
+/// A 64-bit general register's number (`rax` = 0 .. `r15` = 15).
+fn reg(name: &str) -> Option<u64> {
+    const NAMES: [&str; 16] =
+        ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    NAMES.iter().position(|n| *n == name).map(|i| i as u64)
 }
 
 fn hex(s: &str) -> Option<u64> {
@@ -155,20 +178,17 @@ fn hex(s: &str) -> Option<u64> {
 struct Section {
     name: String,
     kind: u32,
-    flags: u64,
-    addr: u64,
     offset: u64,
     size: u64,
     link: u32,
 }
 
 const SHT_SYMTAB: u32 = 2;
-const SHT_NOBITS: u32 = 8;
-const SHF_WRITE: u64 = 1;
-const SHF_ALLOC: u64 = 2;
 const STT_FUNC: u8 = 2;
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PF_W: u32 = 2;
 
 /// A loadable segment: where its file bytes are and where they go.
 pub struct Load {
@@ -234,8 +254,6 @@ impl Elf {
                 Section {
                     name: String::new(),
                     kind: u32_at(&data, h + 4).ok_or_else(bad)?,
-                    flags: u64_at(&data, h + 8).ok_or_else(bad)?,
-                    addr: u64_at(&data, h + 16).ok_or_else(bad)?,
                     offset: u64_at(&data, h + 24).ok_or_else(bad)?,
                     size: u64_at(&data, h + 32).ok_or_else(bad)?,
                     link: u32_at(&data, h + 40).ok_or_else(bad)?,
@@ -328,28 +346,71 @@ impl Elf {
         Ok(out)
     }
 
+    /// `e_type` and `e_entry`.
+    pub fn header(&self) -> Option<(u16, u64)> {
+        Some((u16_at(&self.data, 0x10)?, u64_at(&self.data, 0x18)?))
+    }
+
+    /// The (tag, value) entries of the `PT_DYNAMIC` segment up to `DT_NULL`
+    /// (empty without one).
+    pub fn dynamic(&self) -> Result<Vec<(u64, u64)>> {
+        let bad = || "kernel program headers are malformed".to_owned();
+        let phoff = u64_at(&self.data, 0x20).ok_or_else(bad)?;
+        let phentsize = u64::from(u16_at(&self.data, 0x36).ok_or_else(bad)?);
+        let phnum = u64::from(u16_at(&self.data, 0x38).ok_or_else(bad)?);
+        let mut out = Vec::new();
+        for i in 0..phnum {
+            let h = phoff + i * phentsize;
+            if u32_at(&self.data, h).ok_or_else(bad)? != PT_DYNAMIC {
+                continue;
+            }
+            let (offset, filesz) =
+                (u64_at(&self.data, h + 8).ok_or_else(bad)?, u64_at(&self.data, h + 32).ok_or_else(bad)?);
+            for at in (offset..offset.saturating_add(filesz)).step_by(16) {
+                let (tag, value) =
+                    (u64_at(&self.data, at).ok_or_else(bad)?, u64_at(&self.data, at + 8).ok_or_else(bad)?);
+                if tag == 0 {
+                    break;
+                }
+                out.push((tag, value));
+            }
+        }
+        Ok(out)
+    }
+
     /// `len` bytes of the file at `offset`, if it has them.
     pub fn file_bytes(&self, offset: u64, len: u64) -> Option<&[u8]> {
         let start = usize::try_from(offset).ok()?;
         self.data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
     }
 
-    /// The 8-byte value at `addr` if it lies in a loaded, read-only section.
+    /// The 8-byte value the file holds at `addr` if that lies in a
+    /// read-only `PT_LOAD` segment (the kernel maps those r-- / r-x for
+    /// good). In the position-independent kernel a GOT slot is relocated by
+    /// the bootloader, but `--apply-dynamic-relocs` leaves its link-time
+    /// value in the file, which is the address the other symbols have.
     pub fn read_only_u64(&self, addr: u64) -> Option<u64> {
-        let s = self.sections.iter().find(|s| {
-            s.flags & SHF_ALLOC != 0
-                && s.flags & SHF_WRITE == 0
-                && s.kind != SHT_NOBITS
-                && addr >= s.addr
-                && addr.checked_add(8).is_some_and(|e| e <= s.addr + s.size)
-        })?;
-        u64_at(&self.data, s.offset + (addr - s.addr))
+        let phoff = u64_at(&self.data, 0x20)?;
+        let phentsize = u64::from(u16_at(&self.data, 0x36)?);
+        let phnum = u64::from(u16_at(&self.data, 0x38)?);
+        (0..phnum).map(|i| phoff + i * phentsize).find_map(|h| {
+            let (kind, flags) = (u32_at(&self.data, h)?, u32_at(&self.data, h + 4)?);
+            let (offset, vaddr, filesz) =
+                (u64_at(&self.data, h + 8)?, u64_at(&self.data, h + 16)?, u64_at(&self.data, h + 32)?);
+            let inside = addr >= vaddr && addr.checked_add(8).is_some_and(|e| e <= vaddr.saturating_add(filesz));
+            (kind == PT_LOAD && flags & PF_W == 0 && inside).then(|| u64_at(&self.data, offset + (addr - vaddr)))?
+        })
     }
 }
 
 // --------------------------------------------------------------------------
 // Graph
 // --------------------------------------------------------------------------
+
+/// Instructions after a jump-table load within which `jmpq *%reg` through
+/// the loaded register is its dispatch (LLVM emits `movslq; addq; jmpq`,
+/// sometimes with a few argument moves in between).
+const TABLE_WINDOW: u32 = 8;
 
 /// Build the call graph from the symbol table, `.stack_sizes` and the
 /// disassembly.
@@ -382,9 +443,17 @@ pub fn graph(elf: &Elf, disasm: &str) -> Result<Vec<Func>> {
         (addr < funcs[i].end).then_some(i)
     };
     let mut grow = vec![0u64; funcs.len()];
+    // Instructions left in which a `jmpq *%reg` of function `table.0` is
+    // the dispatch of the jump table whose entry was just loaded.
+    let mut table = (usize::MAX, 0u32, 0u64);
     for l in disasm.lines() {
         let Some((addr, insn)) = parse_line(l) else { continue };
         let Some(i) = containing(addr, &funcs) else { continue };
+        let dispatch = |r: u64| table.0 == i && table.1 > 0 && table.2 == r;
+        let next = match insn {
+            Insn::TableLoad(r) => (i, TABLE_WINDOW, r),
+            _ => (table.0, table.1.saturating_sub(1), table.2),
+        };
         let target = |t: u64| index.get(&t).copied();
         match insn {
             Insn::Call(t) => match target(t) {
@@ -407,10 +476,12 @@ pub fn graph(elf: &Elf, disasm: &str) -> Result<Vec<Func>> {
                     None => funcs[i].indirect.push(addr),
                 }
             }
-            Insn::CallIndirect | Insn::JumpIndirect => funcs[i].indirect.push(addr),
+            Insn::JumpReg(r) if dispatch(r) => {}
+            Insn::CallIndirect | Insn::JumpIndirect | Insn::JumpReg(_) => funcs[i].indirect.push(addr),
             Insn::Grow(n) => grow[i] += n,
-            Insn::JumpTable | Insn::Other => {}
+            Insn::JumpTable | Insn::TableLoad(_) | Insn::Other => {}
         }
+        table = next;
     }
     for (f, g) in funcs.iter_mut().zip(grow) {
         if f.estimated {
@@ -789,6 +860,10 @@ mod tests {
         assert_eq!(p("ffffffff80001000:      \tcallq\t*-0x60(%rbp)"), Some(Insn::CallIndirect));
         assert_eq!(p("ffffffff80001000:      \tcallq\t*%rax"), Some(Insn::CallIndirect));
         assert_eq!(p("ffffffff80001000:      \tjmpq\t*(%rdi)"), Some(Insn::JumpIndirect));
+        assert_eq!(p("ffffffff80001000:      \tjmpq\t*%rax"), Some(Insn::JumpReg(0)));
+        assert_eq!(p("ffffffff80001000:      \tmovslq\t(%rcx,%rax,4), %rax"), Some(Insn::TableLoad(0)));
+        assert_eq!(p("ffffffff80001000:      \tmovslq\t0x8(%rcx,%rax,4), %rax"), Some(Insn::Other));
+        assert_eq!(p("ffffffff80001000:      \tmovslq\t(%rcx), %rax"), Some(Insn::Other));
         assert_eq!(p("ffffffff80001000:      \tpushq\t%rbp"), Some(Insn::Grow(8)));
         assert_eq!(p("ffffffff80001000:      \tpushq\t$0x2"), Some(Insn::Grow(8)));
         assert_eq!(p("ffffffff80001000:      \tsubq\t$0x58, %rsp"), Some(Insn::Grow(0x58)));

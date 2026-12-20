@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use seraph_frame::trap::{self, PageFaultError, SelectorError, TrapContext, TrapFrame};
-use seraph_frame::{cpu, serial, stack};
+use seraph_frame::{cpu, paging, serial, stack};
 
 use crate::{Outcome, console, kprint, kprintln};
 
@@ -14,7 +14,13 @@ pub fn init() {
 
 fn on_trap(frame: &TrapFrame, ctx: &TrapContext) {
     match frame.vector {
-        3 => kprintln!("\x1b[93m[trap] #BP Breakpoint at rip {:#x}; resuming\x1b[0m", frame.rip),
+        // RIP as an offset into the image (add the link base for the ELF's
+        // symbol): this line is not a dump, so it must not give the KASLR
+        // slide away, and no console line holds a kernel virtual address.
+        3 => kprintln!(
+            "\x1b[93m[trap] #BP Breakpoint at rip kernel+{:#x}; resuming\x1b[0m",
+            frame.rip.wrapping_sub(paging::kernel_slide()).wrapping_sub(paging::KERNEL_LINK_BASE)
+        ),
         _ => fatal(frame, ctx),
     }
 }
@@ -53,6 +59,10 @@ fn fatal(f: &TrapFrame, ctx: &TrapContext) -> ! {
         }
         kprintln!();
     }
+    // As Linux's `Kernel Offset:` line: the registers above hold addresses
+    // as loaded; subtract the slide for the ELF's. Only ever printed here,
+    // when the machine stops.
+    kprintln!("  kernel offset {:#x} from {:#x}", paging::kernel_slide(), paging::KERNEL_LINK_BASE);
     kprintln!("System halted.\x1b[0m");
     crate::stop(Outcome::TrapDumped)
 }

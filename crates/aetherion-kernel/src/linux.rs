@@ -44,7 +44,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cherub_cap::Rights;
-use cherub_fs::blake3;
+use cherub_crypto::rand::{Drbg, EntropyPool, Source};
+use cherub_crypto::secret::Key32;
 use cherub_fs::service::Volume;
 use ophanim_agent::sched::{self, Pid, Placement, Tid};
 use ophanim_agent::user::{self, Step, UserHandler};
@@ -218,20 +219,74 @@ fn ldt_errno(e: seraph_frame::paging::MapError) -> Errno {
     }
 }
 
-static ENTROPY: AtomicU64 = AtomicU64::new(0);
+/// The kernel CSPRNG: a `cherub-crypto` ratcheting DRBG (SHAKE256). A leaf
+/// spinlock: nothing is taken under it and it is held for one `fill`.
+static RNG: SpinLock<Option<Drbg>> = SpinLock::new(None);
 
-/// Random bytes: BLAKE3 over RDRAND (when present), the TSC, the clock and
-/// a counter. Good enough for ASLR-free AT_RANDOM and hash seeds; not a
-/// vetted CSPRNG.
+/// Seed material gathered without any lock: RDRAND words (when the CPU has
+/// it) and the low bits of TSC deltas around a little work, through the
+/// entropy pool (SHAKE256).
+fn gather() -> Key32 {
+    let mut p = EntropyPool::new();
+    for _ in 0..8 {
+        if let Some(r) = cpu::rdrand64() {
+            p.add(Source::Rdrand, &r.to_le_bytes());
+        }
+    }
+    let mut prev = cpu::rdtsc();
+    let mut acc = [0u8; 32];
+    for slot in acc.iter_mut() {
+        let mut x = prev;
+        for _ in 0..64 {
+            x = x.rotate_left(7) ^ cpu::rdtsc();
+        }
+        let now = cpu::rdtsc();
+        *slot = (now.wrapping_sub(prev) ^ x) as u8;
+        prev = now;
+    }
+    p.add(Source::Jitter, &acc);
+    p.add(Source::Other, &platform::now_ns().to_le_bytes());
+    Key32::new(p.extract())
+}
+
+/// Random bytes from the kernel CSPRNG: address-space layouts, `AT_RANDOM`,
+/// `getrandom`, per-boot keys. Seeded on first use from [`gather`], stirred
+/// with the attestation DRBG's output (TPM entropy when there is one) by
+/// [`stir_random`], and reseeded with a fresh RDRAND word and the TSC before
+/// every output, so a captured state does not predict later outputs.
 pub(crate) fn random(buf: &mut [u8]) {
-    for chunk in buf.chunks_mut(32) {
-        let mut seed = [0u8; 32];
-        seed[..8].copy_from_slice(&cpu::rdrand64().unwrap_or(0).to_le_bytes());
-        seed[8..16].copy_from_slice(&cpu::rdtsc().to_le_bytes());
-        seed[16..24].copy_from_slice(&platform::now_ns().to_le_bytes());
-        seed[24..].copy_from_slice(&ENTROPY.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-        let d = blake3::derive_key("aetherion linux personality random bytes", &seed);
-        chunk.copy_from_slice(&d[..chunk.len()]);
+    let mut fresh = [0u8; 16];
+    fresh[..8].copy_from_slice(&cpu::rdrand64().unwrap_or(0).to_le_bytes());
+    fresh[8..].copy_from_slice(&cpu::rdtsc().to_le_bytes());
+    let mut g = RNG.lock();
+    if g.is_none() {
+        drop(g);
+        // Gathering takes a moment: not under the lock. A racing first
+        // caller's generator is reseeded with ours instead of replaced.
+        let seed = gather();
+        g = RNG.lock();
+        match g.as_mut() {
+            Some(d) => d.reseed(&seed[..]),
+            None => *g = Some(Drbg::new("aetherion kernel random bytes", &seed)),
+        }
+    }
+    if let Some(d) = g.as_mut() {
+        d.reseed(&fresh);
+        d.fill(buf);
+    }
+}
+
+/// Mix 32 bytes of the attestation DRBG (RDRAND, jitter and the TPM's
+/// `GetRandom` when present) into the kernel CSPRNG. Takes `ATTEST`: call
+/// with no spinlock and no other sleeping mutex held.
+pub(crate) fn stir_random() {
+    let mut more = Key32::new([0u8; 32]);
+    if crate::attest::with(|a| a.random(&mut more[..])).is_some() {
+        let mut first = [0u8; 1];
+        random(&mut first);
+        if let Some(d) = RNG.lock().as_mut() {
+            d.reseed(&more[..]);
+        }
     }
 }
 

@@ -65,9 +65,10 @@ use seraph_gpu::kms::{
 };
 use seraph_gpu::{DeviceInfo, Rect};
 
+use crate::aslr::Layout;
 use crate::attest::AttestVal;
 use crate::linux::{Host, Id, Linux, Loaded, from_service};
-use crate::mm::{Backing, CHUNK, FillBufs, FillReq, Mm, PAGE, STACK_TOP, Tally, UserSpace};
+use crate::mm::{Backing, CHUNK, FillBufs, FillReq, Mm, PAGE, Tally, UserSpace};
 use crate::stack::{self, at};
 use crate::vfs;
 
@@ -370,6 +371,9 @@ pub(crate) struct LoadJob {
     /// bytes at once (the personality's `prefill` switch: always on but in
     /// host tests of demand paging).
     pub prefill: bool,
+    /// Randomize the image's layout ([`crate::aslr`]): the personality's
+    /// switch, off for a process with `ADDR_NO_RANDOMIZE`.
+    pub aslr: bool,
 }
 
 /// GPU work: one call into the KMS core, under the GPU lock.
@@ -1523,7 +1527,16 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
         path = interp;
         prog = open_program(host, j, &path)?;
     }
-    let img = match elf::parse_head(&prog.head, prog.size, elf::DYN_BASE) {
+    // One layout per image, drawn from the kernel's DRBG before anything is
+    // placed (`ADDR_NO_RANDOMIZE`: the fixed one).
+    let layout = if j.aslr {
+        let mut seed = [0u8; crate::aslr::SEED];
+        host.random(&mut seed);
+        Layout::random(&seed)
+    } else {
+        Layout::FIXED
+    };
+    let img = match elf::parse_placed(&prog.head, prog.size, |a| layout.dyn_base(a)) {
         Ok(img) => img,
         Err(e) => {
             close_handle(host, prog.agent, prog.cap);
@@ -1545,7 +1558,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
                     return Err(e);
                 }
             };
-            let iimg = elf::parse_head(&iprog.head, iprog.size, elf::INTERP_BASE)
+            let iimg = elf::parse_placed(&iprog.head, iprog.size, |a| layout.interp_base(a))
                 .map_err(|e| e.errno())
                 .and_then(|i| if i.interp.is_some() { Err(elf::ElfError::Interpreter.errno()) } else { Ok(i) });
             match iimg {
@@ -1569,7 +1582,7 @@ fn load<S: UserSpace, H: Host<Space = S>>(host: &mut H, j: &LoadJob, tally: &Tal
         }
     };
     let mut mm = Mm::new(space);
-    let built = load_into(host, j, tally, &mut mm, &path, &argv, &img, &prog, interp.as_ref());
+    let built = load_into(host, j, tally, &mut mm, &path, &argv, &img, &prog, interp.as_ref(), layout);
     match built {
         Ok((ctx, digest)) => {
             let mut cmdline = Vec::new();
@@ -1623,8 +1636,11 @@ fn load_into<S: UserSpace, H: Host<Space = S>>(
     img: &elf::Image,
     prog: &Program,
     interp: Option<&(String, elf::Image, Program)>,
+    layout: Layout,
 ) -> Result<(UserContext, [u8; 32]), Errno> {
+    mm.set_mmap_top(layout.mmap_top)?;
     mm.load_image(img)?;
+    mm.push_brk(layout.brk_gap);
     let streamed = stream_program(host, prog, img, mm, tally, j.prefill)?;
     streamed.back(img, mm);
     let digest = streamed.digest;
@@ -1665,8 +1681,8 @@ fn load_into<S: UserSpace, H: Host<Space = S>>(
     ];
     let a: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
     let e: Vec<&[u8]> = j.envp.iter().map(Vec::as_slice).collect();
-    let st = stack::build(STACK_TOP, &a, &e, &aux, random, path.as_bytes())?;
-    mm.load_stack(&st.bytes)?;
+    let st = stack::build(layout.stack_image_top(), &a, &e, &aux, random, path.as_bytes())?;
+    mm.load_stack(layout.stack_top, layout.stack_image_top(), &st.bytes)?;
     Ok((UserContext::new(start, st.sp), digest))
 }
 

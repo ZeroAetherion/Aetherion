@@ -3,9 +3,11 @@ target = "x86_64-unknown-none"
 
 [target.x86_64-unknown-none]
 rustflags = [
-    # Higher-half kernel at 0xffffffff80000000, non-PIE.
+    # Higher-half kernel linked at 0xffffffff80000000 as a static PIE: Limine
+    # slides it (KASLR) and applies its R_X86_64_RELATIVE relocations
+    # (docs/design/kaslr-pcr8.md, option A).
     "-C", "code-model=kernel",
-    "-C", "relocation-model=static",
+    "-C", "relocation-model=pie",
     "-C", "force-frame-pointers=yes",
     # x86-64-v3 is the hardware floor (verified via CPUID at boot by seraph-frame).
     # Ring 0 keeps the target's soft-float ABI: no SSE/AVX state is touched in the

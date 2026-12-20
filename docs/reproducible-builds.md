@@ -45,7 +45,7 @@ sha256 <hex>  aetherion.iso
 sha256 <hex>  aetherion-usb.img
 sha256 <hex>  limine/BOOTX64.EFI (input)
 sha256 <hex>  limine/limine-uefi-cd.bin (input)
-kernel-image-sha256 <hex>  (__text_start..__rodata_end as loaded)
+kernel-image-sha256 <hex>  (__text_start..__rodata_end at the link base: as loaded, minus the KASLR slide)
 pcr8               <hex>  (software bank, or a TPM PCR 8 nothing extended before Aetherion)
 ```
 
@@ -83,10 +83,16 @@ from the same commit).
 ## Computing PCR 8 as a verifier
 
 The kernel measures `__text_start..__rodata_end`: its text and read-only data, including the GOT,
-as Limine loaded them. The extended value is an IMA-style template:
+the relocation table (`.rela.dyn`) and `.dynamic`. The kernel is a static PIE that Limine loads at
+a random slide (KASLR), so the loaded bytes differ from boot to boot at every relocation slot; the
+kernel therefore hashes each slot in the range as `loaded value - slide`, and refuses to boot when
+that is not the slot's link-time value (`ophanim_attest::pcr::LoadedImage`). The link passes
+`--apply-dynamic-relocs`, so those link-time values are the bytes in the ELF file: the measured
+image is the file's, whatever the slide, and the slide appears in no measurement, log or quote
+(design: [design/kaslr-pcr8.md](design/kaslr-pcr8.md)). The extended value is an IMA-style template:
 
 ```
-image    = bytes [__text_start, __rodata_end) of the loaded kernel
+image    = bytes [__text_start, __rodata_end) of the kernel at its link address
              (the PT_LOAD file bytes, zero where no segment covers an address)
 template = SHA-256( u16le(1 = EventKind::Kernel) ‖ SHA-256(image) ‖ u16le(len(desc)) ‖ desc )
 desc     = "aetherion-kernel text+rodata"   (ophanim_attest::pcr::KERNEL_EVENT)

@@ -39,15 +39,138 @@ pub const KERNEL_EVENT: &[u8] = b"aetherion-kernel text+rodata";
 /// The value [`PCR_KERNEL`] holds after boot in a software bank, or in a
 /// TPM whose PCR 8 nothing before Aetherion extended: one extend of the
 /// kernel event over zero. `image` is the kernel's text and read-only data
-/// as loaded (`__text_start..__rodata_end`), which is what `cargo xtask
-/// repro` publishes: a verifier computes the expected value from a release
-/// build without booting it.
+/// (`__text_start..__rodata_end`) as its ELF file holds them, which is what
+/// `cargo xtask repro` publishes: a verifier computes the expected value
+/// from a release build without booting it. The running kernel measures the
+/// same bytes wherever it was loaded ([`LoadedImage`]).
 pub fn kernel_pcr(image: &[u8]) -> [u8; 32] {
     let event =
         Event { pcr: PCR_KERNEL, kind: EventKind::Kernel, digest: sha256(&[image]), data: KERNEL_EVENT.to_vec() };
     let mut bank = PcrBank::new();
     bank.extend(PCR_KERNEL, &event.template());
     bank.read(PCR_KERNEL)
+}
+
+/// Size of an `Elf64_Rela` entry.
+pub const RELA_ENTRY: usize = 24;
+/// `R_X86_64_RELATIVE`: the slot holds `addend + slide`.
+pub const R_X86_64_RELATIVE: u32 = 8;
+
+/// Why a loaded kernel image cannot be measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocError {
+    /// The table is not a whole number of 24-byte entries.
+    Table,
+    /// Entry `index` is not a symbol-less `R_X86_64_RELATIVE`.
+    Type {
+        /// Its position in the table.
+        index: usize,
+    },
+    /// Entry `index`'s slot does not lie after the one before it (the table
+    /// must be sorted by offset, slots never overlapping).
+    Unsorted {
+        /// Its position in the table.
+        index: usize,
+    },
+    /// Entry `index`'s slot lies outside the kernel image, or half inside
+    /// the measured range.
+    Outside {
+        /// Its position in the table.
+        index: usize,
+    },
+    /// Entry `index`'s slot does not hold `addend + slide`: the loader
+    /// relocated it wrongly (or something patched it).
+    Misapplied {
+        /// Its position in the table.
+        index: usize,
+    },
+    /// The measured range or the image bounds make no sense.
+    Bounds,
+}
+
+/// A kernel image loaded at its link address plus a slide (KASLR), with
+/// the relocation table the loader applied. All addresses are link-time
+/// ones.
+///
+/// [`digest`](Self::digest) is the SHA-256 of the image **normalized**:
+/// every relocation slot inside it is hashed as `loaded value - slide`, its
+/// link-time value, which is what the kernel's ELF file holds there (it is
+/// linked with `--apply-dynamic-relocs`). So the digest, and PCR 8 with it,
+/// is a function of the build alone, whatever the slide; and it still binds
+/// exactly the bytes that run: bytes outside a slot are hashed as they
+/// are, a slot matches only if it holds `link value + slide`, and the set
+/// of slots comes from the table, which lies inside the measured range
+/// itself (`docs/design/kaslr-pcr8.md`, option A).
+#[derive(Clone, Copy, Debug)]
+pub struct LoadedImage<'a> {
+    /// The measured bytes as loaded (text + read-only data).
+    pub bytes: &'a [u8],
+    /// Link-time address of `bytes[0]`.
+    pub link_start: u64,
+    /// Link-time bounds of the whole image (start, end): every relocation
+    /// slot must lie inside them.
+    pub link_bounds: (u64, u64),
+    /// Loaded address minus link-time address.
+    pub slide: u64,
+    /// The `Elf64_Rela` table (`.rela.dyn`).
+    pub relocations: &'a [u8],
+}
+
+impl LoadedImage<'_> {
+    /// SHA-256 of the normalized image, or why the image is refused.
+    /// Nothing is allocated; the table is walked once.
+    pub fn digest(&self) -> Result<[u8; 32], RelocError> {
+        let (lo, hi) = self.link_bounds;
+        let len = self.bytes.len() as u64;
+        let end = self.link_start.checked_add(len).ok_or(RelocError::Bounds)?;
+        if lo > self.link_start || end > hi {
+            return Err(RelocError::Bounds);
+        }
+        if !self.relocations.len().is_multiple_of(RELA_ENTRY) {
+            return Err(RelocError::Table);
+        }
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        let mut sha = Sha256::new();
+        // `fed`: bytes of the image hashed so far; `after`: the link address
+        // the next slot may start at.
+        let (mut fed, mut after) = (0usize, lo);
+        for (index, e) in self.relocations.as_chunks::<RELA_ENTRY>().0.iter().enumerate() {
+            let (offset, info, addend) = (word(&e[..8]), word(&e[8..16]), word(&e[16..]));
+            if info != u64::from(R_X86_64_RELATIVE) {
+                return Err(RelocError::Type { index });
+            }
+            let slot_end = offset.checked_add(8).filter(|&e| offset >= lo && e <= hi);
+            let Some(slot_end) = slot_end else { return Err(RelocError::Outside { index }) };
+            if offset < after {
+                return Err(RelocError::Unsorted { index });
+            }
+            after = slot_end;
+            if slot_end <= self.link_start || offset >= end {
+                continue; // writable data: relocated, not measured
+            }
+            if offset < self.link_start || slot_end > end {
+                return Err(RelocError::Outside { index });
+            }
+            let at = (offset - self.link_start) as usize;
+            let link = word(&self.bytes[at..at + 8]).wrapping_sub(self.slide);
+            if link != addend {
+                return Err(RelocError::Misapplied { index });
+            }
+            sha.update(&self.bytes[fed..at]).update(&link.to_le_bytes());
+            fed = at + 8;
+        }
+        Ok(sha.update(&self.bytes[fed..]).finalize())
+    }
+
+    /// The value [`PCR_KERNEL`] holds after this image was measured (see
+    /// [`kernel_pcr`]): the same for every slide.
+    pub fn pcr(&self) -> Result<[u8; 32], RelocError> {
+        let event =
+            Event { pcr: PCR_KERNEL, kind: EventKind::Kernel, digest: self.digest()?, data: KERNEL_EVENT.to_vec() };
+        let mut bank = PcrBank::new();
+        bank.extend(PCR_KERNEL, &event.template());
+        Ok(bank.read(PCR_KERNEL))
+    }
 }
 
 /// What an event measured.
@@ -269,6 +392,184 @@ mod tests {
 
     fn ev(pcr: u8, kind: EventKind, what: &[u8]) -> Event {
         Event { pcr, kind, digest: sha256(&[what]), data: what.to_vec() }
+    }
+
+    /// A synthetic kernel: 4 KiB of requests (unmeasured), 3 pages of text
+    /// and rodata with slots at awkward places, the table inside rodata,
+    /// then a data page with one slot.
+    struct Fake {
+        whole: Vec<u8>,
+        rela: (usize, usize),
+    }
+    const BASE: u64 = 0xffff_ffff_8000_0000;
+    const MEASURED: (usize, usize) = (0x1000, 0x4000);
+    const SLOTS: [u64; 7] = [0x1000, 0x1ff8, 0x1ffc + 8, 0x2ffd, 0x3008, 0x3ff8, 0x4010];
+
+    impl Fake {
+        fn new() -> Self {
+            Self::with(&SLOTS)
+        }
+        fn with(slots: &[u64]) -> Self {
+            let mut whole: Vec<u8> = (0..0x5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let rela = (0x3100, 0x3100 + slots.len() * RELA_ENTRY);
+            for (i, &off) in slots.iter().enumerate() {
+                let addend = BASE + 0x1234 + 0x111 * i as u64;
+                whole[off as usize..off as usize + 8].copy_from_slice(&addend.to_le_bytes());
+                let e = &mut whole[rela.0 + i * RELA_ENTRY..][..RELA_ENTRY];
+                e[..8].copy_from_slice(&(BASE + off).to_le_bytes());
+                e[8..16].copy_from_slice(&u64::from(R_X86_64_RELATIVE).to_le_bytes());
+                e[16..].copy_from_slice(&addend.to_le_bytes());
+            }
+            Self { whole, rela }
+        }
+        /// What a loader does: every slot gets `addend + slide`.
+        fn load(&self, slide: u64) -> Vec<u8> {
+            let mut m = self.whole.clone();
+            for e in self.whole[self.rela.0..self.rela.1].as_chunks::<RELA_ENTRY>().0 {
+                let off = (u64::from_le_bytes(e[..8].try_into().unwrap()) - BASE) as usize;
+                let addend = u64::from_le_bytes(e[16..].try_into().unwrap());
+                m[off..off + 8].copy_from_slice(&addend.wrapping_add(slide).to_le_bytes());
+            }
+            m
+        }
+        fn view<'a>(&self, loaded: &'a [u8], slide: u64) -> LoadedImage<'a> {
+            LoadedImage {
+                bytes: &loaded[MEASURED.0..MEASURED.1],
+                link_start: BASE + MEASURED.0 as u64,
+                link_bounds: (BASE, BASE + loaded.len() as u64),
+                slide,
+                relocations: &loaded[self.rela.0..self.rela.1],
+            }
+        }
+        fn file_image(&self) -> &[u8] {
+            &self.whole[MEASURED.0..MEASURED.1]
+        }
+    }
+
+    #[test]
+    fn pcr8_is_the_same_for_every_slide_and_equals_the_files() {
+        let f = Fake::new();
+        let want = kernel_pcr(f.file_image());
+        let (mut slide, mut state) = (0u64, 0x9e37_79b9_7f4a_7c15u64);
+        let mut seen = alloc::collections::BTreeSet::new();
+        for i in 0..2000u64 {
+            let loaded = f.load(slide);
+            let v = f.view(&loaded, slide);
+            assert_eq!(v.digest(), Ok(sha256(&[f.file_image()])), "slide {slide:#x}");
+            assert_eq!(v.pcr(), Ok(want), "slide {slide:#x}");
+            if slide != 0 {
+                assert_ne!(sha256(&[v.bytes]), sha256(&[f.file_image()]), "the raw image does depend on the slide");
+            }
+            seen.insert(slide);
+            // Page-aligned slides as Limine picks them, and a few wild ones.
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            slide = if i % 97 == 0 { state } else { (state >> 20) & 0x3fff_f000 };
+        }
+        assert!(seen.len() > 1900);
+    }
+
+    #[test]
+    fn a_wrongly_relocated_or_patched_image_is_refused() {
+        let f = Fake::new();
+        let slide = 0x1234_5000;
+        let good = f.load(slide);
+        // The wrong slide for the bytes: every measured slot is off.
+        assert_eq!(f.view(&good, slide + 0x1000).digest(), Err(RelocError::Misapplied { index: 0 }));
+        // One slot patched after loading.
+        let mut bad = good.clone();
+        bad[0x3008] ^= 1;
+        assert_eq!(f.view(&bad, slide).digest(), Err(RelocError::Misapplied { index: 4 }));
+        // A byte outside every slot: measured as it is.
+        let mut bad = good.clone();
+        bad[0x2000] ^= 1;
+        let d = f.view(&bad, slide).digest().unwrap();
+        assert_ne!(d, sha256(&[f.file_image()]));
+        // A slot in writable data is not measured (it changes at run time).
+        let mut data = good.clone();
+        data[0x4010] ^= 0xff;
+        assert_eq!(f.view(&data, slide).digest(), Ok(sha256(&[f.file_image()])));
+        // An entry added to the table to hide a patch changes the digest:
+        // the table is measured.
+        let mut hidden = good.clone();
+        hidden[f.rela.0 + 16] ^= 1; // entry 0's addend
+        hidden[0x1000] ^= 1; // and its slot, to match
+        let d = f.view(&hidden, slide).digest().unwrap();
+        assert_ne!(d, sha256(&[f.file_image()]));
+    }
+
+    #[test]
+    fn malformed_tables_are_refused() {
+        let f = Fake::new();
+        let slide = 0x7000;
+        let good = f.load(slide);
+        let entry = |m: &mut Vec<u8>, i: usize, field: usize, v: u64| {
+            m[f.rela.0 + i * RELA_ENTRY + field * 8..][..8].copy_from_slice(&v.to_le_bytes());
+        };
+        // Not a whole number of entries.
+        let mut v = f.view(&good, slide);
+        v.relocations = &v.relocations[..v.relocations.len() - 1];
+        assert_eq!(v.digest(), Err(RelocError::Table));
+        // Not RELATIVE; RELATIVE with a symbol.
+        for info in [1u64, 7, u64::from(R_X86_64_RELATIVE) | 1 << 32] {
+            let mut m = good.clone();
+            entry(&mut m, 2, 1, info);
+            assert_eq!(f.view(&m, slide).digest(), Err(RelocError::Type { index: 2 }));
+        }
+        // Unsorted (two entries swapped), a repeated slot, overlapping slots.
+        let mut m = good.clone();
+        let (a, b) = (f.rela.0 + RELA_ENTRY, f.rela.0 + 2 * RELA_ENTRY);
+        let (x, y) = (m[a..a + RELA_ENTRY].to_vec(), m[b..b + RELA_ENTRY].to_vec());
+        m[a..a + RELA_ENTRY].copy_from_slice(&y);
+        m[b..b + RELA_ENTRY].copy_from_slice(&x);
+        assert_eq!(f.view(&m, slide).digest(), Err(RelocError::Unsorted { index: 2 }));
+        let mut m = good.clone();
+        entry(&mut m, 1, 0, BASE + SLOTS[0]);
+        assert_eq!(f.view(&m, slide).digest(), Err(RelocError::Unsorted { index: 1 }));
+        let mut m = good.clone();
+        entry(&mut m, 1, 0, BASE + SLOTS[0] + 4);
+        assert_eq!(f.view(&m, slide).digest(), Err(RelocError::Unsorted { index: 1 }));
+        // Outside the image: below it, past its end, wrapping.
+        for off in [BASE - 8, BASE + 0x5000 - 7, u64::MAX - 3, 0] {
+            let mut m = good.clone();
+            entry(&mut m, 6, 0, off);
+            let r = f.view(&m, slide).digest();
+            assert!(
+                matches!(r, Err(RelocError::Outside { index: 6 } | RelocError::Unsorted { index: 6 })),
+                "{off:#x}: {r:?}"
+            );
+        }
+        let mut m = good.clone();
+        entry(&mut m, 0, 0, BASE - 8);
+        assert_eq!(f.view(&m, slide).digest(), Err(RelocError::Outside { index: 0 }));
+        // Half inside the measured range, at either end.
+        let low = Fake::with(&[0x0ffc, 0x2000]);
+        assert_eq!(low.view(&low.load(slide), slide).digest(), Err(RelocError::Outside { index: 0 }));
+        let high = Fake::with(&[0x2000, 0x3ffc]);
+        assert_eq!(high.view(&high.load(slide), slide).digest(), Err(RelocError::Outside { index: 1 }));
+        // Bounds that do not hold the measured range.
+        let mut v = f.view(&good, slide);
+        v.link_bounds = (BASE + 0x2000, BASE + 0x5000);
+        assert_eq!(v.digest(), Err(RelocError::Bounds));
+        let mut v = f.view(&good, slide);
+        v.link_start = u64::MAX - 0x100;
+        assert_eq!(v.digest(), Err(RelocError::Bounds));
+    }
+
+    #[test]
+    fn slots_at_page_edges_and_an_empty_table() {
+        // Slots straddling 4 KiB boundaries inside the range, first and
+        // last bytes of the range, back to back.
+        let f = Fake::with(&[0x1000, 0x1008, 0x1ffd, 0x2ff9, 0x3ff8]);
+        for slide in [0u64, 0x1000, 0x3fff_f000] {
+            let loaded = f.load(slide);
+            assert_eq!(f.view(&loaded, slide).digest(), Ok(sha256(&[f.file_image()])));
+        }
+        // No relocations: the plain hash, but only at slide 0 can a real
+        // image have none.
+        let e = Fake::with(&[]);
+        assert_eq!(e.view(&e.load(0), 0).digest(), Ok(sha256(&[e.file_image()])));
+        let none = LoadedImage { bytes: &[], link_start: 0, link_bounds: (0, 0), slide: 0, relocations: &[] };
+        assert_eq!(none.digest(), Ok(sha256(&[])));
     }
 
     #[test]

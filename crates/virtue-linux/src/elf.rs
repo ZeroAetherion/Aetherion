@@ -157,6 +157,9 @@ pub struct Image {
     pub dynamic: bool,
     /// The program interpreter (`PT_INTERP`), an absolute path.
     pub interp: Option<alloc::string::String>,
+    /// The largest `p_align` of its loadable segments (a randomized load
+    /// bias is a multiple of it: [`crate::aslr::Layout`]).
+    pub align: u64,
 }
 
 impl Image {
@@ -203,6 +206,15 @@ pub fn parse(file: &[u8]) -> Result<Image, ElfError> {
 /// ([`INTERP_BASE`] for a program interpreter; `ET_EXEC` is never biased).
 pub fn parse_at(file: &[u8], dyn_bias: u64) -> Result<Image, ElfError> {
     parse_head(file, file.len() as u64, dyn_bias)
+}
+
+/// Parse and validate a program from its first bytes (see [`parse_head`]),
+/// an `ET_DYN` image at the bias `place` picks for its largest segment
+/// alignment (a randomized base: [`crate::aslr::Layout`]).
+pub fn parse_placed(file: &[u8], size: u64, place: impl Fn(u64) -> u64) -> Result<Image, ElfError> {
+    let img = parse_head(file, size, place(PAGE))?;
+    let bias = place(img.align);
+    if img.pie && bias != img.bias { parse_head(file, size, bias) } else { Ok(img) }
 }
 
 /// Bytes of a program the loader reads before it parses: the ELF header,
@@ -263,6 +275,7 @@ pub fn parse_head(file: &[u8], size: u64, dyn_bias: u64) -> Result<Image, ElfErr
         .collect();
 
     let mut segments = Vec::new();
+    let mut align = PAGE;
     let (mut tls, mut phdr_vaddr, mut dynamic, mut interp) = (None, None, false, None);
     for p in &phdrs {
         match p.kind {
@@ -303,6 +316,9 @@ pub fn parse_head(file: &[u8], size: u64, dyn_bias: u64) -> Result<Image, ElfErr
                         | (if p.flags & PF_W != 0 { Prot::WRITE.bits() } else { 0 })
                         | (if p.flags & PF_X != 0 { Prot::EXEC.bits() } else { 0 }),
                 );
+                if p.align.is_power_of_two() {
+                    align = align.max(p.align);
+                }
                 segments.push(Segment { vaddr, memsz: p.memsz, filesz: p.filesz, offset: p.offset, prot });
             }
             _ => {}
@@ -343,7 +359,7 @@ pub fn parse_head(file: &[u8], size: u64, dyn_bias: u64) -> Result<Image, ElfErr
             .map(|s| s.vaddr + (phoff - s.offset))
             .unwrap_or(0),
     };
-    Ok(Image { pie, bias, entry, phdr, phnum: u64::from(phnum), segments, tls, dynamic, interp })
+    Ok(Image { pie, bias, entry, phdr, phnum: u64::from(phnum), segments, tls, dynamic, interp, align })
 }
 
 /// The interpreter path of a `PT_INTERP` header: absolute, NUL-terminated

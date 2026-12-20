@@ -29,6 +29,7 @@ selftest-wx-rodata = ["selftest"]       # store to .rodata -> #PF (write, protec
 selftest-wx-stack-exec = ["selftest"]   # execute from the stack -> #PF (fetch, protection)
 selftest-vm-unmap-fault = ["selftest"]  # touch a page after unmap -> #PF (not-present)
 selftest-heap = ["selftest"]            # Vec/Box/BTreeMap/Arc on the frame-validated heap; trim
+selftest-kaslr = ["selftest"]           # KASLR: the slide Limine chose, relocations normalized, PCR 8 = the ELF's; booted twice by xtask (two slides, one PCR 8)
 selftest-agents = ["selftest"]          # two agents in two processes: context switch, CR3, caps, budgets
 selftest-thread-stack-overflow = ["selftest"]  # kernel thread recursion -> guard -> #DF on IST1
 selftest-smp = ["selftest"]             # APs online, per-CPU tables, local APIC ticks, IPIs, TLB shootdown, IRQ-safe locks

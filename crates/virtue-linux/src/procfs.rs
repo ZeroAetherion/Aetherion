@@ -83,12 +83,15 @@ pub(crate) fn open<S: UserSpace, H: Host<Space = S>>(
     // that the lowest pages can never be mapped (Bun's compiled code relies
     // on it for its null checks).
     match rest {
-        "sys" => return Ok(dir("/proc/sys", &[("vm", Kind::Dir)])),
+        "sys" => return Ok(dir("/proc/sys", &[("kernel", Kind::Dir), ("vm", Kind::Dir)])),
+        "sys/kernel" => return Ok(dir("/proc/sys/kernel", &[("randomize_va_space", Kind::File)])),
         "sys/vm" => return Ok(dir("/proc/sys/vm", &[("mmap_min_addr", Kind::File)])),
         _ => {}
     }
     let text = match rest {
         "sys/vm/mmap_min_addr" => format!("{}\n", crate::elf::USER_BOTTOM),
+        // Linux's 2: stack, mmap, PIE and brk are all randomized.
+        "sys/kernel/randomize_va_space" => format!("{}\n", if l.aslr { 2 } else { 0 }),
         "meminfo" => format!(
             "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\nCached:                0 kB\n",
             sys.mem_total / 1024,

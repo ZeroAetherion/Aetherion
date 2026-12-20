@@ -286,9 +286,27 @@ struct ExecutableFileResponse {
 static EXECUTABLE_FILE_REQUEST: Bootloader<Request<ExecutableFileResponse>> =
     Request::new(request_id(0xad97_e90e_83f1_ed67, 0x31eb_5d1c_5ff2_3b69));
 
+#[repr(C)]
+struct ExecutableAddressResponse {
+    revision: u64,
+    physical_base: u64,
+    virtual_base: u64,
+}
+
+/// Where Limine put the kernel image (its virtual base moves with KASLR).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static EXECUTABLE_ADDRESS_REQUEST: Bootloader<Request<ExecutableAddressResponse>> =
+    Request::new(request_id(0x71ba_7686_3cc5_5f63, 0xb264_4a48_c516_a487));
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END_MARKER: Bootloader<[u64; 2]> = Bootloader::new([0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62]);
+
+/// The virtual address Limine loaded the kernel image at, if it said.
+pub(crate) fn executable_virtual_base() -> Option<u64> {
+    response(&EXECUTABLE_ADDRESS_REQUEST).map(|r| r.virtual_base)
+}
 
 /// Physical address of the ACPI RSDP, if the bootloader found one.
 pub(crate) fn rsdp() -> Option<u64> {

@@ -781,6 +781,10 @@ pub(crate) struct Proc {
     /// Aetherion has no set-uid programs or file capabilities, so it changes
     /// nothing else.
     pub no_new_privs: bool,
+    /// `personality(2)`: `PER_LINUX` with or without `ADDR_NO_RANDOMIZE`
+    /// ([`crate::aslr::ADDR_NO_RANDOMIZE`]: images this process execs get
+    /// the fixed layout). Kept by `fork` and `execve`, in checkpoints.
+    pub persona: u32,
     /// `membarrier` registrations (the `MEMBARRIER_CMD_REGISTER_*` bits):
     /// copied by `fork`, cleared by `execve`, as Linux keeps them per mm.
     pub membarrier: u32,
@@ -844,6 +848,11 @@ pub struct Linux<S: UserSpace> {
     /// once ([`PREFILL_MAX`](crate::jobs::PREFILL_MAX)). Always on; host
     /// tests turn it off to exercise demand paging on small programs.
     pub(crate) prefill: bool,
+    /// Whether `execve` randomizes the layout of the image it loads
+    /// ([`crate::aslr`]; `/proc/sys/kernel/randomize_va_space`). On by
+    /// default; a process turns it off for itself with
+    /// `personality(ADDR_NO_RANDOMIZE)`.
+    pub aslr: bool,
     /// Job logs of calls in progress, by thread (0: kernel callers).
     pub(crate) logs: BTreeMap<Id, JobLog<S>>,
     /// Whose call is being dispatched (the thread; 0: a kernel caller).
@@ -934,6 +943,7 @@ impl<S: UserSpace> Linux<S> {
             fill_pool: Vec::new(),
             tally: crate::mm::Tally::default(),
             prefill: true,
+            aslr: true,
             logs: BTreeMap::new(),
             caller: 0,
             stats: Stats::default(),
@@ -1375,6 +1385,7 @@ impl<S: UserSpace> Linux<S> {
             argv: argv.iter().map(|s| s.as_bytes().to_vec()).collect(),
             envp: envp.iter().map(|s| s.as_bytes().to_vec()).collect(),
             prefill: self.prefill,
+            aslr: self.aslr,
         };
         let loaded = self.load_job(job)?;
         let pid = self.alloc_id();
@@ -1461,6 +1472,7 @@ impl<S: UserSpace> Linux<S> {
             execed: false,
             mdwe: 0,
             no_new_privs: false,
+            persona: 0,
             membarrier: 0,
             frozen: false,
             win32: None,

@@ -8,6 +8,7 @@ PHDRS
     text            PT_LOAD FLAGS(5);  /* R-X */
     rodata          PT_LOAD FLAGS(4);  /* R-- */
     data            PT_LOAD FLAGS(6);  /* RW- */
+    dynamic         PT_DYNAMIC FLAGS(4); /* the loader finds .rela.dyn here */
 }
 
 SECTIONS
@@ -34,9 +35,28 @@ SECTIONS
     __text_end = .;
     .rodata : {
         *(.rodata .rodata.*)
-        /* Fully resolved at static link time: keep it read-only. */
+        /* Constants that hold addresses (vtables, fn-pointer tables) and the
+           GOT: relocated once by the bootloader, read-only ever after. */
+        *(.data.rel.ro .data.rel.ro.*)
         *(.got .got.*)
     } :rodata
+
+    /* The relocation table and the dynamic section lie inside the measured
+       range (__text_start..__rodata_end): a loader cannot add a slot to
+       hide a patch (docs/design/kaslr-pcr8.md). */
+    . = ALIGN(8);
+    __rela_start = .;
+    .rela.dyn : {
+        *(.rela.dyn .rela.*)
+    } :rodata
+    __rela_end = .;
+    .dynamic : {
+        *(.dynamic)
+    } :rodata :dynamic
+    .dynsym   : { *(.dynsym) }   :rodata
+    .dynstr   : { *(.dynstr) }   :rodata
+    .gnu.hash : { *(.gnu.hash) } :rodata
+    .hash     : { *(.hash) }     :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
     __rodata_end = .;

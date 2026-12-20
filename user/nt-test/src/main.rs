@@ -101,6 +101,9 @@
 //! * `nt-test procself` (PUI-49): `/proc/self`, `exe` and `cwd` are links
 //!   to `lstat`, `realpath(/proc/self/exe)` is the program, also for a
 //!   bare-name `PATH` launch (`procself.rs`, safe).
+//! * `nt-test aslr`: four `execve`s of this static PIE each see another PIE
+//!   base, `mmap` base and stack; `ADDR_NO_RANDOMIZE` gives one layout;
+//!   `MAP_32BIT` (`aslr.rs`, safe; [`sys::personality`], [`sys::brk_now`]).
 //! * `nt-test kmsg [ro]`: the kernel's record log through `/dev/kmsg` and
 //!   `syslog`, and their refusal without the kernel-log capability
 //!   (`kmsg.rs`, safe).
@@ -138,6 +141,7 @@ type R = Result<(), ()>;
 
 // After `check!`, which they use.
 mod abi;
+mod aslr;
 #[cfg(feature = "big")]
 mod big;
 mod bigmem;
@@ -193,6 +197,7 @@ fn main() -> ExitCode {
         Some("nofile-child") => nofile::child(),
         Some("statfs") => statfs::run(),
         Some("procself") => procself::run(&args[2..]),
+        Some("aslr") => aslr::run(&args[2..]),
         Some("wait") => wait::run(),
         Some("wow64") => wow64::run(),
         Some("wx") => wx::run(),
@@ -212,7 +217,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | nofile | statfs | procself | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | nofile | statfs | procself | aslr | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

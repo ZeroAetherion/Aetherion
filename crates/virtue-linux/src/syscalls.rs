@@ -61,6 +61,7 @@ pub mod nr {
     pub const WAITID: u64 = 247;
     pub const KILL: u64 = 62;
     pub const UNAME: u64 = 63;
+    pub const PERSONALITY: u64 = 135;
     pub const FCNTL: u64 = 72;
     pub const FSYNC: u64 = 74;
     pub const FDATASYNC: u64 = 75;
@@ -1018,6 +1019,23 @@ impl<S: UserSpace> Linux<S> {
                 v(8)
             }
             nr::SCHED_SETAFFINITY => v(0),
+            // `personality`: 0xffffffff reads; `PER_LINUX` with or without
+            // `ADDR_NO_RANDOMIZE` is set (it takes effect at the next
+            // `execve`); any other execution domain or flag is `EINVAL`
+            // (Linux would accept and emulate it). The old value is returned.
+            nr::PERSONALITY => {
+                let pid = self.pid_of(tid)?;
+                let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+                let old = p.persona;
+                let new = a[0] as u32;
+                if new != 0xffff_ffff {
+                    if new & !crate::aslr::ADDR_NO_RANDOMIZE != 0 {
+                        return Err(EINVAL);
+                    }
+                    p.persona = new;
+                }
+                v(i64::from(old))
+            }
             nr::UNAME => {
                 self.put(tid, a[0], &vfs::utsname("aetherion", procfs::RELEASE, procfs::VERSION))?;
                 v(0)
@@ -1622,12 +1640,20 @@ impl<S: UserSpace> Linux<S> {
         const FIXED: u64 = 0x10;
         const ANON: u64 = 0x20;
         const NOREPLACE: u64 = 0x10_0000;
-        let (addr, len, prot, flags, fd, off) = (a[0], a[1], Prot::from_linux(a[2])?, a[3], a[4] as i32, a[5]);
+        const MAP_32BIT: u64 = 0x40;
+        let (mut addr, len, prot, flags, fd, off) = (a[0], a[1], Prot::from_linux(a[2])?, a[3], a[4] as i32, a[5]);
         if off % PAGE != 0 || len == 0 || flags & 3 == 0 {
             return Err(EINVAL);
         }
         let fixed = flags & FIXED != 0;
         let noreplace = flags & NOREPLACE != 0;
+        // `MAP_32BIT`: a free range in the low 2 GiB (from 1 GiB up, as
+        // Linux searches), whatever the randomized `mmap` top is; ignored
+        // with a fixed address, as on Linux. It becomes the hint, which is
+        // free and so honoured by every kind of mapping below.
+        if flags & MAP_32BIT != 0 && !fixed && !noreplace {
+            addr = self.mm(tid)?.find_low(len).ok_or(ENOMEM)?;
+        }
         // Nothing is ever mapped below `mmap_min_addr` (the personality's
         // USER_BOTTOM, readable in /proc/sys/vm): Linux's answer there.
         if (fixed || noreplace) && addr.is_multiple_of(PAGE) && addr < crate::elf::USER_BOTTOM {
@@ -2018,6 +2044,7 @@ impl<S: UserSpace> Linux<S> {
             execed: false,
             mdwe: crate::syscalls::mdwe::inherited(parent.mdwe),
             no_new_privs: parent.no_new_privs,
+            persona: parent.persona,
             nofile: parent.nofile,
             membarrier: parent.membarrier,
             // Windows has no fork: handles and imports are not inherited.
@@ -2087,6 +2114,7 @@ impl<S: UserSpace> Linux<S> {
             argv,
             envp,
             prefill: self.prefill,
+            aslr: self.aslr && p.persona & crate::aslr::ADDR_NO_RANDOMIZE == 0,
         };
         let loaded = self.load_job(job)?;
         // Point of no return: the old image goes, other threads die.

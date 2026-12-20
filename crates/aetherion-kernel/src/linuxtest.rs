@@ -860,6 +860,9 @@ pub fn compat() {
     // PUI-49: /proc/self, exe and cwd are links; realpath(/proc/self/exe)
     // is the program, also for a bare-name PATH launch (Wine's).
     three_runs("procself", &["nt-test", "procself"], Rights::READ);
+    // User ASLR: every execve of a PIE gets another layout (PIE, mmap,
+    // stack, brk); ADDR_NO_RANDOMIZE gives one; nothing left behind.
+    three_runs("aslr", &["nt-test", "aslr"], Rights::READ);
     // PUI-50: private file mappings follow the file until they write a page
     // (Wine's __wine_session view).
     private_mappings();

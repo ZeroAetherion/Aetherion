@@ -102,6 +102,9 @@ pub fn run() {
     #[cfg(feature = "selftest-agents")]
     agents::run();
 
+    #[cfg(feature = "selftest-kaslr")]
+    kaslr::run();
+
     #[cfg(feature = "selftest-smp")]
     crate::hwtest::smp();
 
@@ -664,5 +667,72 @@ mod agents {
         assert_eq!(mem::census().page_tables, pt - 2, "selftest: process roots not freed");
         kprintln!("selftest: thread stacks unmapped, stack slots and process roots freed");
         kprintln!("selftest: agents OK");
+    }
+}
+
+/// KASLR and the reproducible PCR 8 (docs/design/kaslr-pcr8.md, option A).
+/// xtask boots this image twice and requires two different slides and the
+/// same PCR 8, the one it computes from the ELF.
+#[cfg(feature = "selftest-kaslr")]
+mod kaslr {
+    use cherub_crypto::sha2::sha256;
+    use ophanim_attest::pcr::{PCR_KERNEL, RELA_ENTRY, RelocError};
+    use seraph_frame::paging;
+
+    use crate::kprintln;
+
+    pub fn run() {
+        let v = crate::attest::kernel_view();
+        let slide = v.slide;
+        let (lo, hi) = v.link_bounds;
+        assert!(paging::slide_ok(slide, hi - lo), "selftest: the kernel runs at a slide the frame refuses");
+        assert_eq!(lo, paging::KERNEL_LINK_BASE);
+        assert_eq!(slide, paging::kernel_slide());
+        // The table: every entry RELATIVE, sorted, inside the image (the
+        // digest refuses anything else), and some of it in the measured range.
+        let entries = v.relocations.len() / RELA_ENTRY;
+        let end = v.link_start + v.bytes.len() as u64;
+        let measured = v
+            .relocations
+            .as_chunks::<RELA_ENTRY>()
+            .0
+            .iter()
+            .map(|e| u64::from_le_bytes(e[..8].try_into().expect("8 bytes")))
+            .filter(|o| (v.link_start..end).contains(o))
+            .count();
+        assert!(entries > 0 && measured > 0, "selftest: no relocation in the measured range");
+        let digest = v.digest().expect("selftest: the loaded image cannot be normalized");
+        let pcr = v.pcr().expect("selftest: PCR 8 of the loaded image");
+        // What boot measured is this value.
+        let booted = crate::attest::with(|a| a.bank().read(PCR_KERNEL)).expect("selftest: attestation is not up");
+        assert_eq!(booted, pcr, "selftest: PCR 8 is not the normalized image's");
+        // The bytes in memory do depend on the slide; the measurement does not.
+        let raw = sha256(&[v.bytes]);
+        assert_eq!(raw == digest, slide == 0, "selftest: raw and normalized images agree only without a slide");
+        // Any other slide for these bytes is refused: the digest binds the
+        // loaded image and the slide together.
+        let mut wrong = v;
+        wrong.slide = slide ^ 0x1000;
+        assert!(matches!(wrong.digest(), Err(RelocError::Misapplied { .. })), "selftest: a wrong slide was accepted");
+        // Relocated constants are read-only: W^X and no USER leaf, as before.
+        let wx = paging::audit_kernel_wx().expect("selftest: kernel space");
+        assert_eq!((wx.writable_executable, wx.user), (0, 0), "selftest: kernel W^X audit");
+        kprintln!(
+            "selftest: kaslr {} relocations ({} in the measured image) normalized; raw image {}; a wrong slide refused; kernel W^X audit 0 W+X, 0 USER",
+            entries,
+            measured,
+            if slide == 0 { "equals the file (slide 0)" } else { "differs from the file" },
+        );
+        // Self-test builds only: xtask compares two boots. A normal build
+        // never prints the slide outside a trap dump.
+        kprintln!(
+            "selftest: kaslr slide {:#x}; PCR 8 {:02x}{:02x}{:02x}{:02x}..",
+            slide,
+            pcr[0],
+            pcr[1],
+            pcr[2],
+            pcr[3]
+        );
+        kprintln!("selftest: kaslr OK");
     }
 }

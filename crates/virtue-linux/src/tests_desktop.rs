@@ -76,7 +76,7 @@ impl World {
     }
 
     /// A program image written to the volume.
-    fn install(&mut self, path: &str, data: &[u8]) {
+    pub(super) fn install(&mut self, path: &str, data: &[u8]) {
         let (me, root) = (self.me, self.l.config().vol.unwrap());
         let TestHost { vol, reg, .. } = &mut self.h;
         if let Some((dir, _)) = crate::vfs::split(path) {
@@ -86,7 +86,7 @@ impl World {
         vol.as_mut().unwrap().sync(reg, me, root).unwrap();
     }
 
-    fn auxv(&mut self, pid: Id) -> BTreeMap<u64, u64> {
+    pub(super) fn auxv(&mut self, pid: Id) -> BTreeMap<u64, u64> {
         let sp = self.ctx[&pid].regs.rsp;
         let argc = self.u64_at(pid, sp);
         let mut p = sp + 8 * (argc + 2);
@@ -110,6 +110,8 @@ impl World {
 fn dynamic_pie_programs_start_in_their_interpreter() {
     use crate::elf::{DYN_BASE, INTERP_BASE, build, build_dynamic};
     let mut w = world();
+    // Exact addresses below: the fixed layout (randomization: tests_aslr.rs).
+    w.l.aslr = false;
     // The "interpreter": a position-independent image entered at 0x100.
     let ld = build(3, 0x100, &[(1, 5, 0, 0, 0x400, 0x400), (1, 6, 0x1000, 0x1000, 0x10, 0x2000)]);
     w.install("/lib/ld-test.so.1", &ld);

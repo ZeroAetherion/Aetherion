@@ -493,8 +493,9 @@ fn kernel_elf(release: bool) -> PathBuf {
     root().join("target").join(KERNEL_TARGET).join(if release { "release" } else { "debug" }).join(KERNEL_BIN)
 }
 
-/// Guardrail: the kernel must be an ELF64 x86_64 executable with a
-/// higher-half entry point (no 32-bit or identity-mapped entry).
+/// Guardrail: the kernel must be an ELF64 x86_64 static PIE linked in the
+/// higher half (no 32-bit or identity-mapped entry) that Limine can slide
+/// without changing what PCR 8 measures ([`repro::verify_kernel`]).
 fn verify_elf(path: &Path) -> Result {
     let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if data.len() < 64 || &data[..4] != b"\x7fELF" {
@@ -508,10 +509,10 @@ fn verify_elf(path: &Path) -> Result {
         return Err(format!("kernel e_machine is {machine}, expected 62 (x86_64)"));
     }
     let entry = u64::from_le_bytes(data[24..32].try_into().unwrap());
-    if entry < 0xffff_ffff_8000_0000 {
+    if entry < repro::KERNEL_LINK_BASE {
         return Err(format!("kernel entry {entry:#x} is not in the higher half"));
     }
-    Ok(())
+    repro::verify_kernel(&stack::Elf::parse(data)?)
 }
 
 fn limine_dir() -> PathBuf {
@@ -967,6 +968,46 @@ const fn case(name: &'static str, exit: i32, expect: &'static [&'static str]) ->
     }
 }
 
+const KASLR_EXPECT: &[&str] = &[
+    "in the measured image) normalized",
+    "a wrong slide refused; kernel W^X audit 0 W+X, 0 USER",
+    "selftest: kaslr slide 0x",
+    "selftest: kaslr OK",
+    BOOT_COMPLETE,
+];
+
+/// The slide a `kaslr` self-test boot ran at and the PCR 8 prefix it
+/// measured (`selftest: kaslr slide 0x1234000; PCR 8 0a1b2c3d..`).
+fn kaslr_line(log: &str) -> Option<(u64, String)> {
+    let rest = log.split("selftest: kaslr slide 0x").nth(1)?;
+    let slide = u64::from_str_radix(rest.split(';').next()?, 16).ok()?;
+    let pcr = rest.split("PCR 8 ").nth(1)?.get(..8)?.to_owned();
+    Some((slide, pcr))
+}
+
+/// Boots of one image: every slide page-aligned and inside the top 2 GiB,
+/// at least two different ones, and one PCR 8 throughout, `elf_pcr`.
+fn check_kaslr(logs: &[&str], elf_pcr: &[u8; 32]) -> std::result::Result<String, String> {
+    let lines: Vec<(u64, String)> = logs
+        .iter()
+        .map(|l| kaslr_line(l).ok_or("a boot printed no kaslr line"))
+        .collect::<std::result::Result<_, _>>()?;
+    let want = hex(&elf_pcr[..4]);
+    for (slide, pcr) in &lines {
+        if slide % 4096 != 0 || *slide >= 1 << 31 {
+            return Err(format!("kaslr: slide {slide:#x} is not a page-aligned offset in the top 2 GiB"));
+        }
+        if *pcr != want {
+            return Err(format!("kaslr: PCR 8 {pcr}.. at slide {slide:#x}, the ELF gives {want}.."));
+        }
+    }
+    let slides: Vec<String> = lines.iter().map(|l| format!("{:#x}", l.0)).collect();
+    if lines.iter().all(|l| l.0 == lines[0].0) {
+        return Err(format!("kaslr: every boot ran at slide {} (no randomization)", slides[0]));
+    }
+    Ok(format!("slides {} -> one PCR 8 {want}.. = the ELF's", slides.join(", ")))
+}
+
 const PAGING_EXPECT: &[&str] = &[
     "fresh 4K/2M/1G blocks read zero, a released frame came back zeroed",
     "selftest: paging OK",
@@ -1234,11 +1275,11 @@ const LINUX_EXPECT: &[&str] = &[
     "nt-test: wait: waitid P_PID collects a spawned command (WNOWAIT first: SIGCHLD CLD_EXITED pid status 42), WNOHANG -> si_pid 0, a blocking waitid slept ",
     "selftest: wait run 3: nt-test wait exit 0, every child reaped by waitid",
     "selftest: wait third run left every count as the second: zero leaks",
-    "musl-dyn: loaded  ok   program at 0x555555550000, ld-musl at 0x7f0000000000",
+    "musl-dyn: loaded  ok   program in the PIE window at 0x5",
     "musl-dyn: tls     ok   main + 8 threads, each from the initialiser on its own",
     "musl-dyn: unwind  ok   panic caught by catch_unwind (libunwind via dl_iterate_phdr)",
     "musl-dyn: files   ok",
-    "musl-dyn: spawn   ok   /bin/musl-dyn child exit 0 (TLS + unwinding; code at 0x5555",
+    "musl-dyn: spawn   ok   /bin/musl-dyn child exit 0 (TLS + unwinding; code at 0x5",
     "musl-dyn: ld-musl ok   /lib/ld-musl-x86_64.so.1 /bin/musl-dyn child exit 0 (TLS + unwinding; ld-musl mapped the program at ",
     "musl-dyn: all 6 checks passed",
     "selftest: musl-dyn run 3: /bin/musl-dyn through /lib/ld-musl-x86_64.so.1 exit 0",
@@ -1378,6 +1419,9 @@ const COMPAT_EXPECT: &[&str] = &[
     "nt-test: procself: lstat /proc/self, /proc/self/exe and /proc/self/cwd are symbolic links, stat follows them; realpath(/proc/self/exe) = /bin/nt-test, realpath(/proc/self/cwd) = the working directory; started by bare name through PATH it finds itself the same way",
     "selftest: procself run 3: nt-test procself exit 0",
     "selftest: procself third run left every count as the second: zero leaks",
+    "nt-test: aslr: 5 images of this static PIE (itself + 4 execve) saw 5 PIE bases, 5 mmap bases and 5 stacks, the heap at a varying distance, all aligned and below 2^47 - 4096; MAP_32BIT in [1 GiB, 2 GiB); personality(ADDR_NO_RANDOMIZE): two execve with one layout, the PIE at 0x555555550000; an unknown persona EINVAL; PER_LINUX randomizes again",
+    "selftest: aslr run 3: nt-test aslr exit 0",
+    "selftest: aslr third run left every count as the second: zero leaks",
     "nt-test: privmap: privprobe 6/6 seen (named and unlinked files; PROT_READ and PROT_READ|PROT_WRITE MAP_PRIVATE views in another process, by fork or SCM_RIGHTS; changed through MAP_SHARED and by pwrite); a written page is the process's own (MAP_SHARED, pread and the volume unchanged) while the rest follows the file, MADV_DONTNEED gives it back; PROT_READ -> PROT_READ|PROT_WRITE still copies on write; ftruncate growth shows; a fork child keeps the parent's copy and shares the rest",
     "selftest: privmap run 3: nt-test privmap exit 0, ",
     " private views over shared pages, no shared memory or unlinked file left",
@@ -2289,6 +2333,10 @@ const SELFTESTS: &[SelfTest] = &[
         EXIT_TRAP_DUMPED,
         &["*** CPU EXCEPTION: #PF Page Fault (vector 14) ***", "[read, not-present, supervisor]"],
     ),
+    // KASLR (docs/design/kaslr-pcr8.md, option A): the same image booted
+    // twice must run at two different slides and measure the same PCR 8,
+    // the one the ELF gives (`check_kaslr`).
+    SelfTest { reboot_expect: KASLR_EXPECT, ..case("kaslr", EXIT_FINISHED, KASLR_EXPECT) },
     case(
         "heap",
         EXIT_FINISHED,
@@ -2843,6 +2891,23 @@ fn guest_la57(opts: &Opts) -> bool {
         .is_ok_and(|c| c.lines().filter(|l| l.starts_with("flags")).any(|l| l.split_whitespace().any(|w| w == "la57")))
 }
 
+/// The first line of `log` holding a hexadecimal number in the kernel half
+/// (`0xffff8000_00000000` and up, written with 16 digits), if any. All ones
+/// (a mask, `u64::MAX`) is not an address. Lines a self-test build prints
+/// about itself (`selftest: ...`: the paging, heap, SMP and ring cases show
+/// where things are mapped) are not what a normal kernel prints and are
+/// left out; everything else in the log is.
+fn kernel_address(log: &str) -> Option<&str> {
+    log.lines().filter(|line| !line.trim_start().starts_with("selftest:")).find(|line| {
+        line.split(|c: char| !c.is_ascii_hexdigit() && c != 'x').any(|tok| {
+            let digits = tok.rsplit('x').next().unwrap_or("");
+            digits.len() == 16
+                && digits != "ffffffffffffffff"
+                && u64::from_str_radix(digits, 16).is_ok_and(|v| v >= 0xffff_8000_0000_0000)
+        })
+    })
+}
+
 fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str, la57: bool) -> Vec<String> {
     let mut problems = Vec::new();
     match code {
@@ -2880,6 +2945,14 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str, la57: bool) -> 
                 problems.push(format!("log contains {line:?}"));
             }
         }
+    }
+    // No kernel virtual address on the console outside a trap dump: under
+    // KASLR one would give the slide away (and /dev/kmsg shows Ring 3 the
+    // console's lines).
+    if case.exit == EXIT_FINISHED
+        && let Some(leak) = kernel_address(log)
+    {
+        problems.push(format!("the log prints a kernel virtual address: {leak:?}"));
     }
     if case.exit != EXIT_PANICKED && log.contains("KERNEL PANIC") {
         problems.push("unexpected kernel panic".into());
@@ -3278,6 +3351,29 @@ fn selftest(opts: &Opts) -> Result {
             problems.extend(
                 check_selftest(&again, code, &log, guest_la57(opts)).into_iter().map(|p| format!("second boot: {p}")),
             );
+            // The second boot runs at another address and measures the same.
+            let measured = repro::kernel_measurement(&kernel_elf(opts.release));
+            if let (Some(logged), Ok((_, pcr))) = (repro::logged_pcr8(&log), &measured)
+                && hex(&pcr[..4]) != logged
+            {
+                problems
+                    .push(format!("second boot: PCR 8: the kernel measured {logged}.., the ELF gives {}", hex(pcr)));
+            }
+            if case.feature == "kaslr" && problems.is_empty() {
+                let first = fs::read_to_string(&log_path).unwrap_or_default();
+                let mut boots = vec![first, log.clone()];
+                // Two boots pick the same slide once in 2^18: look again
+                // before calling it no randomization.
+                if kaslr_line(&boots[0]).map(|l| l.0) == kaslr_line(&boots[1]).map(|l| l.0) {
+                    let (_, raw) = run_captured(qemu_command(&case_opts, &media)?, selftest_timeout(case))?;
+                    boots.push(strip_ansi(&raw));
+                }
+                let boots: Vec<&str> = boots.iter().map(String::as_str).collect();
+                match measured.and_then(|(_, pcr)| check_kaslr(&boots, &pcr)) {
+                    Ok(note) => notes.push(note),
+                    Err(e) => problems.push(e),
+                }
+            }
             if case.ramroot
                 && let Some(img) = &rootfs
             {
@@ -3493,6 +3589,26 @@ mod winsize_tests {
 #[cfg(test)]
 mod log_check_tests {
     use super::*;
+
+    #[test]
+    fn kernel_addresses_in_a_log_are_found() {
+        for clean in [
+            "  attest      kernel image 2840 KiB -> PCR 8 497b85a7..",
+            "  mask 0xffffffffffffffff, user rsp 0x00007ffc12345678",
+            "  hhdm        phys 0x0000000100000000..0x0000000180000000",
+            "  digest ffffffff80000000aa (18 digits: no address)",
+            "selftest: kaslr slide 0x65e31000; PCR 8 497b85a7..",
+            "selftest: cpu0 apic 0 gdt 0xffffffffb72b3fe0 (a self-test build's own line)",
+            "[trap] #BP Breakpoint at rip kernel+0x3bcc66; resuming",
+        ] {
+            assert_eq!(kernel_address(clean), None, "{clean}");
+        }
+        for leak in ["  gdt at 0xffffffff80123000", "  hhdm offset ffff800000000000", "ok\n  stack=0xffffc90000001000,"]
+        {
+            let leak = leak.replace("\\n", "\n");
+            assert!(kernel_address(&leak).is_some(), "{leak}");
+        }
+    }
 
     #[test]
     fn only_record_bytes_may_change() {

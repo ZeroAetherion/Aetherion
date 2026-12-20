@@ -152,7 +152,7 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
     })
 }
 
-const STATE_VERSION: u8 = 6;
+const STATE_VERSION: u8 = 7;
 const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
 const MAX_FD: i32 = crate::fdtable::NR_OPEN as i32;
 
@@ -168,6 +168,11 @@ struct ProcImage {
     exe_digest: [u8; 32],
     brk_start: u64,
     brk: u64,
+    /// Where `mmap` allocates downwards from: the randomized layout the
+    /// process got at `execve` (since `STATE_VERSION` 7).
+    mmap_top: u64,
+    /// `personality(2)` (since `STATE_VERSION` 7).
+    persona: u32,
     actions: Vec<(i32, SigAction)>,
     /// `PR_SET_MDWE` flags.
     mdwe: u8,
@@ -200,6 +205,8 @@ impl ProcImage {
         w.fixed(&self.exe_digest);
         w.u64(self.brk_start);
         w.u64(self.brk);
+        w.u64(self.mmap_top);
+        w.u32(self.persona);
         w.u32(self.actions.len() as u32);
         for (signo, a) in &self.actions {
             w.i32(*signo);
@@ -236,6 +243,7 @@ impl ProcImage {
         let umask = r.u32().map_err(bad)?;
         let exe_digest = r.array::<32>().map_err(bad)?;
         let (brk_start, brk) = (r.u64().map_err(bad)?, r.u64().map_err(bad)?);
+        let (mmap_top, persona) = (r.u64().map_err(bad)?, r.u32().map_err(bad)?);
         let n = r.count(36, 64).map_err(bad)?;
         let mut actions = Vec::with_capacity(n);
         let mut last = 0;
@@ -274,6 +282,9 @@ impl ProcImage {
             && cwd.starts_with('/')
             && brk_start <= brk
             && brk <= USER_TOP
+            && mmap_top.is_multiple_of(crate::mm::PAGE)
+            && (crate::elf::USER_BOTTOM..=crate::mm::MMAP_TOP).contains(&mmap_top)
+            && persona & !crate::aslr::ADDR_NO_RANDOMIZE == 0
             && crate::syscalls::mdwe::set(0, [0, u64::from(mdwe), 0, 0, 0, 0]).is_ok_and(|m| m == mdwe)
             && membarrier & !crate::syscalls::membarrier::REGISTERABLE == 0;
         if !ok {
@@ -289,6 +300,8 @@ impl ProcImage {
             exe_digest,
             brk_start,
             brk,
+            mmap_top,
+            persona,
             actions,
             mdwe,
             no_new_privs,
@@ -381,7 +394,7 @@ pub fn build_mm<S: UserSpace>(space: S, regions: &[Region], process: &[u8]) -> R
     for r in regions {
         areas.push((r.start, r.end, Prot::from_linux(u64::from(r.prot))?, vma_kind(r.kind)?));
     }
-    Mm::rebuild(space, areas, p.brk_start, p.brk)
+    Mm::rebuild(space, areas, p.brk_start, p.brk, p.mmap_top)
 }
 
 /// A checkpoint image checked against the personality, ready to install.
@@ -594,6 +607,8 @@ impl<S: UserSpace> Linux<S> {
             exe_digest: p.exe_digest,
             brk_start: mm.brk_start,
             brk: mm.brk,
+            mmap_top: mm.mmap_top(),
+            persona: p.persona,
             actions: p.actions.iter().collect(),
             mdwe: p.mdwe,
             no_new_privs: p.no_new_privs,
@@ -789,6 +804,7 @@ impl<S: UserSpace> Linux<S> {
         p.mdwe = inst.proc.mdwe;
         // Never cleared, not even by a rewind to before it was set.
         p.no_new_privs |= inst.proc.no_new_privs;
+        p.persona = inst.proc.persona;
         p.membarrier = inst.proc.membarrier;
         p.sigq = inst.proc.sigq;
         p.frozen = false;
@@ -906,6 +922,7 @@ impl<S: UserSpace> Linux<S> {
             execed: false,
             mdwe: inst.proc.mdwe,
             no_new_privs: inst.proc.no_new_privs,
+            persona: inst.proc.persona,
             membarrier: inst.proc.membarrier,
             frozen: false,
             win32: None,
@@ -944,6 +961,8 @@ mod image_tests {
             exe_digest: [7; 32],
             brk_start: 0x40_0000,
             brk: 0x40_1000,
+            mmap_top: crate::mm::MMAP_TOP,
+            persona: 0,
             actions: Vec::new(),
             mdwe: 0,
             no_new_privs: true,

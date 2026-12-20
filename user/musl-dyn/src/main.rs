@@ -26,10 +26,18 @@ use std::cell::Cell;
 use std::process::{Command, ExitCode};
 use std::{env, fs, panic, thread};
 
-/// Where the kernel puts a PIE and its interpreter (`virtue-linux`'s
-/// `DYN_BASE` / `INTERP_BASE`).
+/// Where the kernel puts a PIE and its interpreter: each at a random page
+/// of its own window (`virtue-linux`'s `aslr`: `DYN_BASE` / `INTERP_LOW`
+/// plus 28 bits of pages), or at the window's start with
+/// `ADDR_NO_RANDOMIZE`. An image may reach a little past its window's end.
 const DYN_BASE: u64 = 0x5555_5555_0000;
-const INTERP_BASE: u64 = 0x7f00_0000_0000;
+const INTERP_LOW: u64 = 0x7d00_0000_0000;
+const WINDOW: u64 = (1 << 40) + (64 << 20);
+
+/// The lowest mapping that starts in the window at `low`.
+fn in_window(starts: &[u64], low: u64) -> Option<u64> {
+    starts.iter().copied().filter(|s| (low..low + WINDOW).contains(s)).min()
+}
 const LOADER: &str = "/lib/ld-musl-x86_64.so.1";
 
 thread_local! {
@@ -51,13 +59,19 @@ fn map_starts() -> Result<Vec<u64>, String> {
 
 fn t_loaded() -> Outcome {
     let starts = map_starts()?;
-    if !starts.contains(&DYN_BASE) {
-        return Err(format!("no mapping at the PIE base {DYN_BASE:#x}: {starts:x?}"));
+    let Some(program) = in_window(&starts, DYN_BASE) else {
+        return Err(format!("no mapping in the PIE window from {DYN_BASE:#x}: {starts:x?}"));
+    };
+    let Some(interp) = in_window(&starts, INTERP_LOW) else {
+        return Err(format!("no mapping in the interpreter window from {INTERP_LOW:#x}: {starts:x?}"));
+    };
+    if program % 4096 != 0 || interp % 4096 != 0 {
+        return Err(format!("unaligned bases: program {program:#x}, ld-musl {interp:#x}"));
     }
-    if !starts.contains(&INTERP_BASE) {
-        return Err(format!("no mapping at the interpreter base {INTERP_BASE:#x}: {starts:x?}"));
-    }
-    Ok(format!("program at {DYN_BASE:#x}, ld-musl at {INTERP_BASE:#x} ({} mappings)", starts.len()))
+    Ok(format!(
+        "program in the PIE window at {program:#x}, ld-musl in the interpreter window at {interp:#x} ({} mappings)",
+        starts.len()
+    ))
 }
 
 fn t_tls() -> Outcome {
@@ -143,16 +157,16 @@ fn run_child(what: &str, cmd: &mut Command) -> Result<(u64, bool), String> {
     Ok((code, interp))
 }
 
-/// A code address inside the image the kernel loaded at the PIE base.
+/// A code address inside the image the kernel loaded in the PIE window.
 fn in_pie(code: u64) -> bool {
-    (DYN_BASE..DYN_BASE + (64 << 20)).contains(&code)
+    (DYN_BASE..DYN_BASE + WINDOW).contains(&code)
 }
 
 fn t_spawn() -> Outcome {
     let (code, interp) = run_child("spawn /bin/musl-dyn child", Command::new("/bin/musl-dyn").arg("child"))?;
     if !in_pie(code) || !interp {
         return Err(format!(
-            "the kernel did not load the child at the PIE base with ld-musl: code {code:#x}, interp {interp}"
+            "the kernel did not load the child in the PIE window with ld-musl: code {code:#x}, interp {interp}"
         ));
     }
     Ok(format!("/bin/musl-dyn child exit 0 (TLS + unwinding; code at {code:#x}, through ld-musl)"))
@@ -160,7 +174,7 @@ fn t_spawn() -> Outcome {
 
 fn t_loader() -> Outcome {
     let (code, interp) = run_child("ld-musl as the program", Command::new(LOADER).args(["/bin/musl-dyn", "child"]))?;
-    // The kernel mapped only the loader (at the PIE base, no interpreter);
+    // The kernel mapped only the loader (in the PIE window, no interpreter);
     // the program's code is wherever ld-musl's own mmap put it.
     if in_pie(code) || interp {
         return Err(format!("not mapped by ld-musl: code {code:#x}, kernel interpreter {interp}"));
@@ -169,11 +183,11 @@ fn t_loader() -> Outcome {
 }
 
 /// `child`: TLS and a caught panic in a fresh process; report where this
-/// code runs and whether the kernel mapped an interpreter (a mapping at the
-/// interpreter base).
+/// code runs and whether the kernel mapped an interpreter (a mapping in the
+/// interpreter window).
 fn child() -> ExitCode {
     let code = child as fn() -> ExitCode as usize;
-    let interp = map_starts().is_ok_and(|s| s.contains(&INTERP_BASE));
+    let interp = map_starts().is_ok_and(|s| in_window(&s, INTERP_LOW).is_some());
     match (t_tls(), t_unwind()) {
         (Ok(_), Ok(_)) => {
             println!("child: ok {code:#x} {}", if interp { "interp" } else { "no-interp" });

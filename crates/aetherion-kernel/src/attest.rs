@@ -314,6 +314,20 @@ fn probe_tpm() -> Option<Tpm<MmioTpm>> {
     }
 }
 
+/// The loaded kernel image as the measurement sees it: text and rodata,
+/// the relocation table the bootloader applied and the slide it chose
+/// (KASLR). Its digest is the build's, whatever the slide.
+pub(crate) fn kernel_view() -> ophanim_attest::pcr::LoadedImage<'static> {
+    let k = paging::kernel_image();
+    ophanim_attest::pcr::LoadedImage {
+        bytes: k.bytes,
+        link_start: k.link_start,
+        link_bounds: k.link_bounds,
+        slide: k.slide,
+        relocations: k.relocations,
+    }
+}
+
 /// Measure the boot, derive the machine key and start the `attest` service.
 pub fn init() {
     let t0 = platform::now_ns();
@@ -346,8 +360,13 @@ pub fn init() {
         tsc_hz: platform::clock().map_or(0, |c| c.tsc_hz),
         tpm: tpm.map(|t| Box::new(t) as Box<dyn ophanim_attest::tpm::PcrDevice>),
     });
-    let img = paging::kernel_image();
-    a.measure(PCR_KERNEL, EventKind::Kernel, &sha256(&[img]), ophanim_attest::pcr::KERNEL_EVENT);
+    // PCR 8: the image normalized by the KASLR slide, so the value is the
+    // build's, whatever address this boot runs at. An image that cannot be
+    // normalized (a relocation the loader got wrong, a table that is not
+    // what the linker wrote) does not boot: nothing is measured or run on it.
+    let img = kernel_view();
+    let digest = img.digest().unwrap_or_else(|e| panic!("kernel image cannot be measured: {:?}", e));
+    a.measure(PCR_KERNEL, EventKind::Kernel, &digest, ophanim_attest::pcr::KERNEL_EVENT);
     let what: &[u8] = match source {
         KeySource::TpmNv { .. } => b"machine key: TPM NV seed",
         KeySource::Ephemeral => b"machine key: per boot",
@@ -392,7 +411,7 @@ pub fn init() {
             KeySource::TpmNv { created: false } => "TPM NV",
             KeySource::Ephemeral => "per boot (no persistent TPM NV)",
         },
-        img.len() >> 10,
+        img.bytes.len() >> 10,
         pcr8[0],
         pcr8[1],
         pcr8[2],

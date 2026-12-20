@@ -129,14 +129,16 @@ fn set_mtime(path: &Path, time: SystemTime) -> Result {
     fs::File::open(path).and_then(|f| f.set_modified(time)).map_err(|e| format!("set mtime of {}: {e}", path.display()))
 }
 
-/// The kernel's text and read-only data as Limine loads them:
-/// `__text_start..__rodata_end`, each byte from the `PT_LOAD` segment that
-/// covers it, zero where none does (page padding between segments, which
-/// the bootloader's zeroed allocations leave zero).
-pub fn kernel_image(elf: &Elf) -> Result<Vec<u8>> {
-    let start = elf.symbol("__text_start").ok_or("the kernel has no __text_start symbol")?;
-    let end = elf.symbol("__rodata_end").ok_or("the kernel has no __rodata_end symbol")?;
-    let len = end.checked_sub(start).filter(|&l| l > 0 && l < 1 << 30).ok_or("bad __text_start..__rodata_end")?;
+/// The address the kernel is linked at (`seraph_frame::paging::KERNEL_LINK_BASE`,
+/// `linker.ld`): Limine loads it there plus a random slide (KASLR).
+pub const KERNEL_LINK_BASE: u64 = 0xffff_ffff_8000_0000;
+
+/// The bytes the file gives the addresses `start..end`: each from the
+/// `PT_LOAD` segment that covers it, zero where none does (page padding
+/// between segments, which the bootloader's zeroed allocations leave zero,
+/// and `.bss`).
+fn link_bytes(elf: &Elf, start: u64, end: u64) -> Result<Vec<u8>> {
+    let len = end.checked_sub(start).filter(|&l| l > 0 && l < 1 << 30).ok_or("bad kernel address range")?;
     let mut image = vec![0u8; len as usize];
     for seg in elf.loads()? {
         let file_end = seg.vaddr + seg.filesz;
@@ -149,6 +151,84 @@ pub fn kernel_image(elf: &Elf) -> Result<Vec<u8>> {
         image[(lo - start) as usize..(hi - start) as usize].copy_from_slice(src);
     }
     Ok(image)
+}
+
+fn sym(elf: &Elf, name: &str) -> Result<u64> {
+    elf.symbol(name).ok_or_else(|| format!("the kernel has no {name} symbol"))
+}
+
+/// The kernel's text and read-only data as its file holds them:
+/// `__text_start..__rodata_end`. The running kernel measures the same bytes
+/// wherever Limine slid it: it hashes every relocation slot as its
+/// link-time value (`ophanim_attest::pcr::LoadedImage`), and the kernel is
+/// linked with `--apply-dynamic-relocs`, so the file holds exactly that
+/// value in each slot ([`verify_kernel`] checks it).
+pub fn kernel_image(elf: &Elf) -> Result<Vec<u8>> {
+    link_bytes(elf, sym(elf, "__text_start")?, sym(elf, "__rodata_end")?)
+        .map_err(|e| format!("__text_start..__rodata_end: {e}"))
+}
+
+/// Guardrail for the KASLR build (docs/design/kaslr-pcr8.md, option A): the
+/// kernel must be a position-independent ELF64 linked at
+/// [`KERNEL_LINK_BASE`] whose only relocations are `R_X86_64_RELATIVE`,
+/// sorted, inside the image, none in text; the table the bootloader applies
+/// (`PT_DYNAMIC`'s) must be the one inside the measured range, and every
+/// measured slot must hold its link-time value in the file. Then the PCR 8
+/// computed from the file is the one every boot measures.
+pub fn verify_kernel(elf: &Elf) -> Result {
+    use ophanim_attest::pcr::{LoadedImage, RELA_ENTRY};
+    let (etype, entry) = elf.header().ok_or("kernel has no ELF header")?;
+    if etype != 3 {
+        return Err(format!("kernel e_type is {etype}, expected 3 (ET_DYN: a static PIE Limine can slide)"));
+    }
+    let [start, text, text_end, rodata_end, end, rela, rela_end] =
+        ["__kernel_start", "__text_start", "__text_end", "__rodata_end", "__kernel_end", "__rela_start", "__rela_end"]
+            .map(|n| sym(elf, n));
+    let (start, text, text_end, rodata_end, end, rela, rela_end) =
+        (start?, text?, text_end?, rodata_end?, end?, rela?, rela_end?);
+    if start != KERNEL_LINK_BASE {
+        return Err(format!("kernel is linked at {start:#x}, expected {KERNEL_LINK_BASE:#x}"));
+    }
+    if !(start <= text
+        && text < text_end
+        && text_end <= rela
+        && rela < rela_end
+        && rela_end <= rodata_end
+        && rodata_end <= end)
+    {
+        return Err("kernel section symbols are out of order (the relocation table must lie in rodata)".into());
+    }
+    if !(text..text_end).contains(&entry) {
+        return Err(format!("kernel entry {entry:#x} is not in its text"));
+    }
+    if elf.loads()?.iter().any(|l| l.vaddr < start || l.vaddr + l.filesz > end) {
+        return Err("a kernel PT_LOAD segment lies outside __kernel_start..__kernel_end".into());
+    }
+    // The bootloader must apply exactly the measured table, and nothing else.
+    let dynamic = elf.dynamic()?;
+    let tag = |t: u64| dynamic.iter().find(|d| d.0 == t).map(|d| d.1);
+    if tag(7) != Some(rela) || tag(8) != Some(rela_end - rela) || tag(9) != Some(RELA_ENTRY as u64) {
+        return Err("PT_DYNAMIC does not name __rela_start..__rela_end as the RELA table".into());
+    }
+    // DT_PLTRELSZ, DT_REL, DT_JMPREL, DT_RELR, DT_ANDROID_REL(A): a second table.
+    if let Some(d) = dynamic.iter().find(|d| matches!(d.0, 2 | 17 | 23 | 36 | 0x6000_000f | 0x6000_0011)) {
+        return Err(format!("the kernel has a second relocation table (dynamic tag {:#x})", d.0));
+    }
+    let image = link_bytes(elf, text, rodata_end)?;
+    let table = &image[(rela - text) as usize..(rela_end - text) as usize];
+    let view = LoadedImage { bytes: &image, link_start: text, link_bounds: (start, end), slide: 0, relocations: table };
+    let digest = view.digest().map_err(|e| format!("kernel relocation table: {e:?}"))?;
+    if digest != sha256(&[&image]) {
+        return Err("the normalized kernel image differs from the file's".into());
+    }
+    let slot = |e: &[u8]| u64::from_le_bytes(e[..8].try_into().expect("8 bytes"));
+    if let Some(e) = table.as_chunks::<RELA_ENTRY>().0.iter().find(|e| slot(*e) < text_end && slot(*e) + 8 > text) {
+        return Err(format!("the kernel has a text relocation at {:#x}", slot(e)));
+    }
+    if table.is_empty() {
+        return Err("the kernel has no relocations: it was not linked as a PIE".into());
+    }
+    Ok(())
 }
 
 /// (SHA-256 of the kernel image, the PCR 8 value it measures to) of the
@@ -311,7 +391,7 @@ pub fn repro(keep: bool) -> Result {
         manifest.push_str(&format!("sha256 {}  limine/{f} (input)\n", hex(&file_sha256(&limine_dir().join(f))?)));
     }
     manifest.push_str(&format!(
-        "kernel-image-sha256 {}  (__text_start..__rodata_end as loaded)\n\
+        "kernel-image-sha256 {}  (__text_start..__rodata_end at the link base: as loaded, minus the KASLR slide)\n\
          pcr8               {}  (software bank, or a TPM PCR 8 nothing extended before Aetherion)\n",
         hex(&image_a),
         hex(&pcr_a)

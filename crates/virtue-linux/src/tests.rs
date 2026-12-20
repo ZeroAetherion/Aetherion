@@ -26,7 +26,7 @@ struct TestHost {
     vol: Option<Volume<MemDisk>>,
     reg: Registry,
     now: u64,
-    seed: u8,
+    seed: u64,
     console: Vec<u8>,
     logs: Vec<String>,
     spaces: Vec<MockSpace>,
@@ -162,8 +162,13 @@ impl Host for TestHost {
     }
     fn random(&mut self, buf: &mut [u8]) {
         for b in buf {
-            self.seed = self.seed.wrapping_mul(17).wrapping_add(29);
-            *b = self.seed;
+            // SplitMix64, a byte per step: a stand-in for the kernel's DRBG
+            // with no short cycle (layouts are drawn from it).
+            self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            *b = (z ^ (z >> 31)) as u8;
         }
     }
     fn console(&mut self, data: &[u8]) {
@@ -848,6 +853,8 @@ const O_CLOEXEC: u64 = 0o2000000;
 #[test]
 fn spawn_builds_the_linux_initial_stack() {
     let mut w = world();
+    // Exact addresses below: the fixed layout (randomization: tests_aslr.rs).
+    w.l.aslr = false;
     let pid = w.start("/bin/prog", &["prog", "-x"], rw());
     let ctx = w.ctx[&pid].clone();
     assert_eq!(ctx.regs.rip, ENTRY);
@@ -941,6 +948,8 @@ fn errors_map_to_linux_errno_values() {
 #[test]
 fn memory_is_demand_paged_and_accounted() {
     let mut w = world();
+    // Exact addresses below: the fixed layout (randomization: tests_aslr.rs).
+    w.l.aslr = false;
     let pid = w.start("/bin/prog", &["prog"], rw());
     let base = w.call(pid, nr::BRK, &[0]) as u64;
     assert_eq!(base, 0x40_5000);
@@ -3935,6 +3944,9 @@ mod hardlinks;
 
 #[path = "tests_i386.rs"]
 mod i386;
+
+#[path = "tests_aslr.rs"]
+mod aslr;
 
 #[path = "tests_wx.rs"]
 mod wx;

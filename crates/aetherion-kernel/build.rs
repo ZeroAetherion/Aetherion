@@ -7,6 +7,14 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=aetherion-kernel=-T{dir}/linker.ld");
         println!("cargo:rustc-link-arg-bin=aetherion-kernel=-zmax-page-size=0x1000");
         println!("cargo:rustc-link-arg-bin=aetherion-kernel=--no-dynamic-linker");
+        // A static PIE (KASLR). Every relocation slot keeps its link-time
+        // value in the file, so the image normalized by the slide equals the
+        // file's bytes (PCR 8 stays a function of the build); no relocation
+        // may touch text.
+        println!("cargo:rustc-link-arg-bin=aetherion-kernel=-pie");
+        println!("cargo:rustc-link-arg-bin=aetherion-kernel=--apply-dynamic-relocs");
+        println!("cargo:rustc-link-arg-bin=aetherion-kernel=-ztext");
+        println!("cargo:rustc-link-arg-bin=aetherion-kernel=-znorelro");
     }
     println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-changed=build.rs");

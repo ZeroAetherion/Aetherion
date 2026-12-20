@@ -788,9 +788,33 @@ pub fn audit_kernel_wx() -> Option<WxAudit> {
     Some(out)
 }
 
-/// The kernel image's text and read-only data as loaded (what PCR 8
-/// measures). Empty on the host.
-pub fn kernel_image() -> &'static [u8] {
+/// The address the kernel image is linked at (`linker.ld`; `xtask` refuses
+/// a kernel linked anywhere else). The bootloader loads it at this address
+/// plus a random, page-aligned slide (KASLR).
+pub const KERNEL_LINK_BASE: u64 = 0xffff_ffff_8000_0000;
+
+/// The loaded kernel image as the measurement needs it (PCR 8 measures the
+/// image with every relocation slot put back to its link-time value:
+/// `docs/design/kaslr-pcr8.md`, option A). All addresses here are
+/// **link-time** ones; the slide is the only run-time fact and must never
+/// be printed, quoted or measured outside a trap / panic dump.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelImage {
+    /// Text and read-only data as loaded (`__text_start..__rodata_end`).
+    pub bytes: &'static [u8],
+    /// Link-time address of `bytes[0]`.
+    pub link_start: u64,
+    /// Link-time bounds of the whole image (`__kernel_start..__kernel_end`).
+    pub link_bounds: (u64, u64),
+    /// Loaded address minus link-time address.
+    pub slide: u64,
+    /// The `.rela.dyn` table (24-byte `Elf64_Rela` entries), part of `bytes`.
+    pub relocations: &'static [u8],
+}
+
+/// The kernel image's text and read-only data as loaded, with what it takes
+/// to normalize it. Empty on the host.
+pub fn kernel_image() -> KernelImage {
     #[cfg(target_os = "none")]
     {
         let l = layout::kernel_layout();
@@ -799,12 +823,50 @@ pub fn kernel_image() -> &'static [u8] {
         // rodata, mapped r-x / r-- for the kernel's whole lifetime (never
         // unmapped, never writable: W^X), so a shared 'static view of it is
         // never aliased by a writer.
-        unsafe { core::slice::from_raw_parts(l.text_start as *const u8, len) }
+        let bytes = unsafe { core::slice::from_raw_parts(l.text_start as *const u8, len) };
+        let slide = l.start.wrapping_sub(KERNEL_LINK_BASE);
+        // The table lies inside the view (the linker script puts it in
+        // rodata); anything else reads as an empty table, which the
+        // measurement of a slid image then cannot match.
+        let rela = (l.rela_start.checked_sub(l.text_start))
+            .zip(l.rela_end.checked_sub(l.text_start))
+            .and_then(|(a, b)| bytes.get(a as usize..b as usize))
+            .unwrap_or(&[]);
+        KernelImage {
+            bytes,
+            link_start: l.text_start.wrapping_sub(slide),
+            link_bounds: (KERNEL_LINK_BASE, l.end.wrapping_sub(slide)),
+            slide,
+            relocations: rela,
+        }
     }
     #[cfg(not(target_os = "none"))]
     {
-        &[]
+        KernelImage { bytes: &[], link_start: 0, link_bounds: (0, 0), slide: 0, relocations: &[] }
     }
+}
+
+/// The KASLR slide (loaded address minus [`KERNEL_LINK_BASE`]), for trap and
+/// panic dumps only (as Linux's `Kernel Offset:` line). 0 on the host.
+pub fn kernel_slide() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        layout::kernel_layout().start.wrapping_sub(KERNEL_LINK_BASE)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        0
+    }
+}
+
+/// Is a slide the bootloader chose one the kernel can run at? Page-aligned,
+/// never below the link base, and the whole image (`size` bytes) inside the
+/// top 2 GiB that `code-model=kernel` addresses.
+pub fn slide_ok(slide: u64, size: u64) -> bool {
+    slide.is_multiple_of(crate::addr::PAGE_SIZE)
+        && slide < 1 << 31
+        && size != 0
+        && KERNEL_LINK_BASE.checked_add(slide).and_then(|s| s.checked_add(size - 1)).is_some()
 }
 
 /// Translate `va` through the page tables currently loaded in CR3.
@@ -861,6 +923,8 @@ mod layout {
         static __text_end: u8;
         static __rodata_end: u8;
         static __kernel_end: u8;
+        static __rela_start: u8;
+        static __rela_end: u8;
     }
 
     pub(super) struct KernelLayout {
@@ -869,6 +933,8 @@ mod layout {
         pub text_end: u64,
         pub rodata_end: u64,
         pub end: u64,
+        pub rela_start: u64,
+        pub rela_end: u64,
     }
 
     pub(super) fn kernel_layout() -> KernelLayout {
@@ -878,6 +944,8 @@ mod layout {
             text_end: (&raw const __text_end) as u64,
             rodata_end: (&raw const __rodata_end) as u64,
             end: (&raw const __kernel_end) as u64,
+            rela_start: (&raw const __rela_start) as u64,
+            rela_end: (&raw const __rela_end) as u64,
         }
     }
 }
@@ -928,6 +996,15 @@ pub fn init_kernel_space(src: &'static dyn FrameSource) -> Result<KernelSpaceRep
     // 1. Kernel image: 4 KiB pages, W^X per section. Physical addresses come
     //    from the live tables (the image is wherever Limine put it).
     let k = layout::kernel_layout();
+    // KASLR: the image runs wherever the bootloader slid it. Refuse a
+    // placement the code model cannot address or that the bootloader's own
+    // report contradicts, before anything is built on it.
+    if !slide_ok(k.start.wrapping_sub(KERNEL_LINK_BASE), k.end.wrapping_sub(k.start)) {
+        return Err(MapError::Unsupported("kernel image slid outside the top 2 GiB"));
+    }
+    if boot::limine::executable_virtual_base().is_some_and(|b| b != k.start) {
+        return Err(MapError::Unsupported("kernel image is not where the bootloader reports it"));
+    }
     let mut va = k.start;
     while va < k.end {
         if stack::guard_hit(va).is_some() {
@@ -1681,6 +1758,19 @@ impl PartialEq for AddressSpace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_slides_stay_page_aligned_in_the_top_2_gib() {
+        let size = 4 << 20;
+        assert!(slide_ok(0, size), "no KASLR");
+        assert!(slide_ok(0x3fff_f000, size), "Limine's largest slide");
+        assert!(slide_ok((1 << 31) - 4096 - size, size));
+        assert!(!slide_ok(0x1234, size), "not page aligned");
+        assert!(!slide_ok(1 << 31, size), "past the top 2 GiB");
+        assert!(!slide_ok((1 << 31) - 4096, size), "the image would wrap");
+        assert!(!slide_ok(!0xfff, size), "below the link base");
+        assert!(!slide_ok(0, 0), "an empty image");
+    }
 
     #[test]
     fn slot_bitmap_reuses_and_bounds() {
