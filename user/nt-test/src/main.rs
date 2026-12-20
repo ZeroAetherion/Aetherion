@@ -90,6 +90,12 @@
 //!   by `pwrite`, in a forked or `SCM_RIGHTS`-fed client), copy on write,
 //!   `mprotect` to writable, growth, `fork` (`privmap.rs`, safe;
 //!   [`sys::Mapping::private`]).
+//! * `nt-test nofile` (PUI-51): `RLIMIT_NOFILE` read, raised, lowered and
+//!   inherited by `fork` and `execve`; 2048 descriptors past 1024, `dup3`
+//!   and `SCM_RIGHTS` there; `EMFILE` exactly at the soft limit and
+//!   `MSG_CTRUNC` into a full table; every `/proc/self/fd/N` resolving for
+//!   `readlink` and `stat` (`nofile.rs`, safe; [`sys::prlimit_nofile`],
+//!   [`sys::dup_to`]).
 //! * `nt-test statfs` (PUI-47): `statfs` / `fstatfs` with the volume's
 //!   real block and free counts, `/proc`'s magic (`statfs.rs`, safe).
 //! * `nt-test procself` (PUI-49): `/proc/self`, `exe` and `cwd` are links
@@ -140,13 +146,14 @@ mod kmsg;
 mod landlock;
 mod links;
 mod locks;
-mod remap;
+mod nofile;
+mod privmap;
 mod procself;
+mod remap;
 mod shfutex;
+mod signals;
 mod statfs;
 mod unlinked;
-mod privmap;
-mod signals;
 mod wait;
 mod wow64;
 mod wx;
@@ -182,6 +189,8 @@ fn main() -> ExitCode {
         Some("shfutex") => shfutex::run(),
         Some("unlinked") => unlinked::run(),
         Some("privmap") => privmap::run(),
+        Some("nofile") => nofile::run(),
+        Some("nofile-child") => nofile::child(),
         Some("statfs") => statfs::run(),
         Some("procself") => procself::run(&args[2..]),
         Some("wait") => wait::run(),
@@ -203,7 +212,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | statfs | procself | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | nofile | statfs | procself | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

@@ -468,6 +468,9 @@ pub struct Stats {
     /// Private mappings made over a shared object's pages (PUI-50: they see
     /// the object change until they write a page).
     pub cow_maps: u64,
+    /// The most descriptors one process has held at once (PUI-51: past
+    /// 1024 once it raised `RLIMIT_NOFILE`).
+    pub fds_peak: u64,
     /// Processes that enabled the W^X compatibility opt-in (PUI-42).
     pub wx_enabled: u64,
     /// Processes killed because a page fault found no memory (PUI-43).
@@ -679,7 +682,9 @@ impl Thread {
 pub(crate) struct Proc {
     pub ppid: Id,
     pub mm: u64,
-    pub fds: BTreeMap<i32, Fd>,
+    pub fds: crate::fdtable::FdTable,
+    /// `RLIMIT_NOFILE` ([`crate::fdtable`]).
+    pub nofile: crate::fdtable::NoFile,
     pub cwd: String,
     pub exe: String,
     pub cmdline: Vec<u8>,
@@ -1404,7 +1409,8 @@ impl<S: UserSpace> Linux<S> {
         let mut proc = Proc {
             ppid: 0,
             mm: 0,
-            fds: BTreeMap::new(),
+            fds: crate::fdtable::FdTable::default(),
+            nofile: crate::fdtable::NoFile::default(),
             cwd: "/".into(),
             exe: String::new(),
             cmdline: Vec::new(),

@@ -583,7 +583,7 @@ impl<S: UserSpace> Linux<S> {
                 } else {
                     let follow = n == nr::STAT || n == nr::NEWFSTATAT && flags & AT_SYMLINK_NOFOLLOW == 0;
                     let abs = self.path_at(pid, dirfd, &path, follow)?;
-                    self.stat_path(host, pid, &abs)?
+                    self.stat_followed(host, pid, &abs, follow)?
                 };
                 self.put(tid, buf, &st.encode())?;
                 v(0)
@@ -835,7 +835,7 @@ impl<S: UserSpace> Linux<S> {
                 } else {
                     let path = self.user_str(tid, a[0])?;
                     let abs = self.path_at(pid, AT_FDCWD, &path, true)?;
-                    self.stat_path(host, pid, &abs)?
+                    self.stat_followed(host, pid, &abs, true)?
                 };
                 let b = self.statfs_of(&st)?;
                 self.put(tid, a[1], &b)?;
@@ -1033,28 +1033,7 @@ impl<S: UserSpace> Linux<S> {
                 self.put(tid, a[0], &b)?;
                 v(0)
             }
-            nr::GETRLIMIT | nr::PRLIMIT64 | nr::SETRLIMIT => {
-                let (res, old) = match n {
-                    nr::GETRLIMIT => (a[0], a[1]),
-                    nr::SETRLIMIT => (a[0], 0),
-                    _ => (a[1], a[3]),
-                };
-                if res > 15 {
-                    return Err(EINVAL);
-                }
-                if old != 0 {
-                    let (cur, max) = match res {
-                        3 => (crate::mm::STACK_SIZE, u64::MAX),
-                        7 => (crate::files::MAX_FDS as u64, crate::files::MAX_FDS as u64),
-                        _ => (u64::MAX, u64::MAX),
-                    };
-                    let mut b = [0u8; 16];
-                    b[..8].copy_from_slice(&cur.to_le_bytes());
-                    b[8..].copy_from_slice(&max.to_le_bytes());
-                    self.put(tid, old, &b)?;
-                }
-                v(0)
-            }
+            nr::GETRLIMIT | nr::PRLIMIT64 | nr::SETRLIMIT => self.rlimit(tid, pid, n, a),
             nr::GETRUSAGE => {
                 const SELF: i32 = 0;
                 const CHILDREN: i32 = -1;
@@ -1190,6 +1169,63 @@ impl<S: UserSpace> Linux<S> {
                 Err(ENOSYS)
             }
         }
+    }
+
+    /// `getrlimit` / `setrlimit` / `prlimit64`. Only `RLIMIT_NOFILE` is
+    /// kept per process (soft, hard: [`crate::fdtable`]); the other limits
+    /// read as before (`RLIMIT_STACK` the initial stack, the rest
+    /// unlimited) and a new value for them is checked (`EINVAL` when soft >
+    /// hard) and then has no effect. The new value is read and checked
+    /// before anything is written back, so a bad buffer changes nothing.
+    /// `prlimit64` names any live process (pid 0: the caller): every
+    /// process is uid 0 here.
+    fn rlimit(&mut self, tid: Id, pid: Id, n: u64, a: [u64; 6]) -> SysResult {
+        const NOFILE: u64 = 7;
+        let (target, res, new, old) = match n {
+            nr::GETRLIMIT => (pid, a[0], 0, a[1]),
+            nr::SETRLIMIT => (pid, a[0], a[1], 0),
+            _ => {
+                let who = match a[0] as i32 {
+                    0 => pid,
+                    p if p > 0 => p as Id,
+                    _ => return Err(ESRCH),
+                };
+                (who, a[1], a[2], a[3])
+            }
+        };
+        if res > 15 {
+            return Err(EINVAL);
+        }
+        let set = if new == 0 {
+            None
+        } else {
+            let mut b = [0u8; 16];
+            self.mm(tid)?.copy_in(new, &mut b)?;
+            let soft = u64::from_le_bytes(b[..8].try_into().expect("8"));
+            let hard = u64::from_le_bytes(b[8..].try_into().expect("8"));
+            if soft > hard {
+                return Err(EINVAL);
+            }
+            Some(crate::fdtable::NoFile::new(soft, hard))
+        };
+        let p = self.procs.get(&target).ok_or(ESRCH)?;
+        if old != 0 {
+            let (cur, max) = match res {
+                3 => (crate::mm::STACK_SIZE, u64::MAX),
+                NOFILE => (p.nofile.soft, p.nofile.hard),
+                _ => (u64::MAX, u64::MAX),
+            };
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&cur.to_le_bytes());
+            b[8..].copy_from_slice(&max.to_le_bytes());
+            self.put(tid, old, &b)?;
+        }
+        if res == NOFILE
+            && let Some(limits) = set
+        {
+            self.procs.get_mut(&target).ok_or(ESRCH)?.nofile = limits?;
+        }
+        Ok(Ret::Val(0))
     }
 
     fn fcntl<H: Host<Space = S>>(&mut self, host: &mut H, tid: Id, pid: Id, fd: i32, cmd: u32, arg: u64) -> SysResult {
@@ -1982,6 +2018,7 @@ impl<S: UserSpace> Linux<S> {
             execed: false,
             mdwe: crate::syscalls::mdwe::inherited(parent.mdwe),
             no_new_privs: parent.no_new_privs,
+            nofile: parent.nofile,
             membarrier: parent.membarrier,
             // Windows has no fork: handles and imports are not inherited.
             win32: None,
@@ -2353,10 +2390,11 @@ impl<S: UserSpace> Linux<S> {
         timeout: Option<u64>,
         pending: Option<Pending>,
     ) -> SysResult {
-        if nfds > 1024 {
+        let pid = self.pid_of(tid)?;
+        // Linux's bound: the soft RLIMIT_NOFILE.
+        if nfds as u64 > self.procs.get(&pid).ok_or(ESRCH)?.nofile.soft {
             return Err(EINVAL);
         }
-        let pid = self.pid_of(tid)?;
         let mut b = alloc::vec![0u8; nfds * 8];
         self.mm(tid)?.copy_in(fds, &mut b)?;
         let mut ready = 0;

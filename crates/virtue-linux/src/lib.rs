@@ -56,6 +56,7 @@ pub mod elf;
 mod epoll;
 pub mod errno;
 mod eventfd;
+pub mod fdtable;
 mod files;
 mod fill;
 mod futex;

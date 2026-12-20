@@ -1382,6 +1382,12 @@ const COMPAT_EXPECT: &[&str] = &[
     "selftest: privmap run 3: nt-test privmap exit 0, ",
     " private views over shared pages, no shared memory or unlinked file left",
     "selftest: privmap third run left every count as the second: zero leaks",
+    "nt-test: nofile: RLIMIT_NOFILE 1024 / 524288, set to 4096, the hard limit lowered and raised and inherited by fork and execve; 2048 opened up to ",
+    "18 /proc/self/fd links resolve for readlink and stat (files, pipes, sockets, a memfd and /dev/ntsync with 2 objects, below and past 1024); every descriptor closed again",
+    "nt-test: nofile OK",
+    "selftest: nofile run 3: nt-test nofile exit 0, up to ",
+    " descriptors in one process, no description, socket or NT sync object left",
+    "selftest: nofile third run left every count as the second: zero leaks",
     "selftest: compat OK",
     BOOT_COMPLETE,
 ];

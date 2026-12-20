@@ -14,7 +14,7 @@ const DT_LNK: u8 = 10;
 
 impl World {
     /// (`st_mode` type bits, `st_ino`) by `stat` or `lstat`.
-    fn proc_kind_ino(&mut self, pid: Id, path: &str, follow: bool) -> Result<(u32, u64), i64> {
+    pub(super) fn proc_kind_ino(&mut self, pid: Id, path: &str, follow: bool) -> Result<(u32, u64), i64> {
         let (p, st) = (self.cstr(pid, path), self.scratch(pid, 4096));
         match self.call(pid, if follow { nr::STAT } else { nr::LSTAT }, &[p, st]) {
             0 => {
@@ -25,7 +25,7 @@ impl World {
         }
     }
 
-    fn proc_readlink(&mut self, pid: Id, path: &str) -> Result<String, i64> {
+    pub(super) fn proc_readlink(&mut self, pid: Id, path: &str) -> Result<String, i64> {
         let (p, buf) = (self.cstr(pid, path), self.scratch(pid, 4096));
         match self.call(pid, nr::READLINK, &[p, buf, 4096]) {
             n if n >= 0 => Ok(String::from_utf8(self.peek(pid, buf, n as usize)).unwrap()),
@@ -33,7 +33,7 @@ impl World {
         }
     }
 
-    fn proc_dir_kinds(&mut self, pid: Id, path: &str) -> Vec<(String, u8)> {
+    pub(super) fn proc_dir_kinds(&mut self, pid: Id, path: &str) -> Vec<(String, u8)> {
         let fd = self.open(pid, path, 0o200000) as u64;
         let buf = self.scratch(pid, 8192);
         let n = self.call(pid, nr::GETDENTS64, &[fd, buf, 8192]);

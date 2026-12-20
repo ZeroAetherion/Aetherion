@@ -1148,7 +1148,11 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         page cache: privprobe's six cases (named / unlinked, r-- / rw-, changed
                         through MAP_SHARED or pwrite, a forked or SCM_RIGHTS-fed client), copy on
                         write, mprotect to writable, growth, fork (src/privmap.rs, safe;
-                        `sys::Mapping::private`); the `big`
+                        `sys::Mapping::private`), `nofile` (PUI-51): RLIMIT_NOFILE read, set and
+                        inherited by fork and execve, 2048 descriptors past 1024, dup3 and
+                        SCM_RIGHTS there, EMFILE at 1024 and 1500, MSG_CTRUNC into a full table,
+                        every /proc/self/fd link (NT sync objects included) for readlink and stat
+                        (src/nofile.rs, safe; `sys::prlimit_nofile`, `sys::dup_to`); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1398,7 +1402,11 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # in a forked / SCM_RIGHTS-fed client, copy on write and mprotect R -> RW
                                # never reaching the file, ftruncate growth, fork; >= 9 private views per
                                # run, no shared memory, backing or orphan left; the third leaving every
-                               # count as the second); 240 s limit),
+                               # count as the second); `nt-test nofile` 3 runs (PUI-51: RLIMIT_NOFILE
+                               # 1024 / 524288 set and inherited, > 2048 descriptors in one process,
+                               # EMFILE at the soft limit, MSG_CTRUNC into a full table, 18 /proc/self/fd
+                               # links resolving; no description, socket or NT sync object left; the
+                               # third leaving every count as the second); 240 s limit),
                                # ramroot/ramroot-amd (no NVMe: the Linux image as Limine module
                                # /boot/rootfs.img, USB image under VT-d / ISO under AMD-Vi, 1G: mounted in
                                # RAM, /sbin/init + `lxtest ramroot` (/tmp write + read back) 3 runs with zero
@@ -1931,6 +1939,19 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   `/proc`, `/sys`, `/dev`, memfds, pipes, sockets and anonymous inodes answer Linux's magic
   (`0x9fa0`, sysfs, tmpfs, pipefs, sockfs, anon_inodefs) with 0 blocks. `virtue-compat` places Wine
   prefixes on `/data` only when it reports free space (every filesystem read 0 before).
+- **Descriptor tables and `RLIMIT_NOFILE`** (`linux-abi/fdtable.rs`, PUI-51; ABI in
+  `docs/abi/aetherion-compat.md` section 4): a process's table is a map of the slots in use
+  (`FdTable`, nothing sized to the limit, shrinking with every close) with a lowest-free hint, so
+  picking a number is `O(log n)` however many a process holds (wineserver: one per NT sync object).
+  `Proc::nofile` (soft, hard) as Linux's: defaults 1024 / 524288 (systemd's), either raised or
+  lowered up to `NR_OPEN` = 1048576 (`fs.nr_open`; past it `EPERM`, soft > hard `EINVAL`), by
+  `setrlimit` / `prlimit64` (any live pid); inherited by `fork`, kept by `execve`, in checkpoints.
+  The soft limit bounds every call: `EMFILE` (`install`), `dup2`/`dup3` targets `EBADF`, `F_DUPFD`
+  minimums `EINVAL`, `poll` `nfds` `EINVAL`; `SCM_RIGHTS` past it is dropped with `MSG_CTRUNC`.
+  Lowering closes nothing. `/proc/<pid>/limits` in Linux's layout. `stat` / `statfs` of
+  `/proc/<pid>/fd/N` follow the magic link to the description (`Linux::stat_followed`: `fstat` of
+  it), `lstat` is the link. `Stats::fds_peak`: the largest table seen. Host tests check, after
+  every call, that every slot names a live description that counts it (`Linux::fd_audit`).
 - **AF_UNIX** (`linux-abi/unix.rs`): `SOCK_STREAM` and `SOCK_DGRAM`; socket/socketpair/bind/
   listen/accept4/connect/send*/recv*/shutdown/get+setsockopt, epoll readiness. Bookkeeping only:
   messages are byte vectors under `LINUX`, never shared memory. Limits: 256 KiB per stream
@@ -2466,8 +2487,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   - While a shim is on trial the process is **sandboxed**: a fault it does not handle (one that
     would kill) or an exit request freezes and parks it (never kills it), a shim trap blocks the caller; each is an `AdaptEvent`.
     Leaving the sandbox thaws a contained process (a held exit then completes).
-  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 5; 3 added MDWE and the
-    `membarrier` registrations, 4 the pending signals, 5 `no_new_privs`: imports, allocations,
+  - Checkpoints carry the Win32 state (personality `STATE_VERSION` 6; 3 added MDWE and the
+    `membarrier` registrations, 4 the pending signals, 5 `no_new_privs`, 6 `RLIMIT_NOFILE`: imports, allocations,
     handles, sync-object states, file offsets; lane handles -> `-EOPNOTSUPP`), never per-process
     shim bindings: a rewind drops the trial shim. `Linux::win32_residue()` must be `(0, 0)`
     once every process is gone.

@@ -783,6 +783,35 @@ fn private_mappings() {
     kprintln!("selftest: privmap third run left every count as the second: zero leaks");
 }
 
+/// `nt-test nofile` 3 times (PUI-51): `RLIMIT_NOFILE` raised past 1024,
+/// thousands of descriptors and `EMFILE` at the soft limit, every
+/// `/proc/self/fd` link (NT sync objects included) resolving; nothing left.
+fn descriptor_limits() {
+    let mut second = None;
+    let mut third = None;
+    for run in 1..=3u32 {
+        let pid = linux::spawn("/bin/nt-test", &["nt-test", "nofile"], ENV, Rights::READ | Rights::WRITE)
+            .expect("selftest: spawn nt-test nofile");
+        assert_eq!(linux::wait(pid), Some(ExitStatus::Code(0)), "selftest: nt-test nofile run {run} failed");
+        crate::selftest::wait_threads_gone();
+        let snap = linux::snapshot().expect("personality");
+        assert_eq!((snap.processes, snap.threads, snap.residue), (0, 0, (0, 0, 0)), "selftest: nofile residue");
+        assert_eq!((snap.shm, snap.sockets, snap.ntsync), ((0, 0), (0, 0), (0, 0)), "selftest: nofile left objects");
+        let peak = snap.stats.fds_peak;
+        assert!(peak > 2048, "selftest: nofile run {run}: at most {peak} descriptors in one process");
+        kprintln!(
+            "selftest: nofile run {run}: nt-test nofile exit 0, up to {peak} descriptors in one process, no description, socket or NT sync object left"
+        );
+        match run {
+            2 => second = Some(usage()),
+            3 => third = Some(usage()),
+            _ => {}
+        }
+    }
+    assert_eq!(second, third, "selftest: nofile resources leaked between runs");
+    kprintln!("selftest: nofile third run left every count as the second: zero leaks");
+}
+
 /// The `compat` self-test (PUI-41..43): what Wine's pure WoW64 needs.
 #[cfg_attr(not(feature = "selftest-compat"), allow(dead_code))]
 pub fn compat() {
@@ -834,6 +863,7 @@ pub fn compat() {
     // PUI-50: private file mappings follow the file until they write a page
     // (Wine's __wine_session view).
     private_mappings();
+    descriptor_limits();
     kprintln!("selftest: compat OK");
 }
 

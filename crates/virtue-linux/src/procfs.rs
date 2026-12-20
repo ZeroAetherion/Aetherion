@@ -41,7 +41,7 @@ pub(crate) fn ino(path: &str) -> u64 {
 }
 
 const TOP_FILES: &[&str] = &["cpuinfo", "filesystems", "loadavg", "meminfo", "mounts", "stat", "uptime", "version"];
-const PID_FILES: &[&str] = &["cmdline", "comm", "maps", "stat", "status"];
+const PID_FILES: &[&str] = &["cmdline", "comm", "limits", "maps", "stat", "status"];
 
 fn dir(path: &str, names: &[(&str, Kind)]) -> Opened {
     Opened::Dir(
@@ -167,6 +167,7 @@ fn open_pid<S: UserSpace, H: Host<Space = S>>(
         "cmdline" => return Ok(Opened::File(p.cmdline.clone())),
         "comm" => format!("{}\n", p.comm),
         "maps" => mm.map(|m| m.maps(&p.exe)).unwrap_or_default(),
+        "limits" => limits(p.nofile),
         "stat" => {
             let state = if p.zombie.is_some() { 'Z' } else { 'R' };
             let start = p.start_ns.saturating_sub(l.boot_ns) / crate::syscalls::TICK_NS;
@@ -272,6 +273,45 @@ pub(crate) fn follow<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str, follow: boo
         }
         _ => None,
     }
+}
+
+/// `/proc/<pid>/limits` in Linux's layout: the values `getrlimit` reports
+/// (only `RLIMIT_NOFILE` is per process).
+fn limits(nofile: crate::fdtable::NoFile) -> String {
+    let show = |v: u64| if v == u64::MAX { String::from("unlimited") } else { v.to_string() };
+    let stack = crate::mm::STACK_SIZE;
+    let rows: [(&str, u64, u64, &str); 16] = [
+        ("Max cpu time", u64::MAX, u64::MAX, "seconds"),
+        ("Max file size", u64::MAX, u64::MAX, "bytes"),
+        ("Max data size", u64::MAX, u64::MAX, "bytes"),
+        ("Max stack size", stack, u64::MAX, "bytes"),
+        ("Max core file size", u64::MAX, u64::MAX, "bytes"),
+        ("Max resident set", u64::MAX, u64::MAX, "bytes"),
+        ("Max processes", u64::MAX, u64::MAX, "processes"),
+        ("Max open files", nofile.soft, nofile.hard, "files"),
+        ("Max locked memory", u64::MAX, u64::MAX, "bytes"),
+        ("Max address space", u64::MAX, u64::MAX, "bytes"),
+        ("Max file locks", u64::MAX, u64::MAX, "locks"),
+        ("Max pending signals", u64::MAX, u64::MAX, "signals"),
+        ("Max msgqueue size", u64::MAX, u64::MAX, "bytes"),
+        ("Max nice priority", u64::MAX, u64::MAX, ""),
+        ("Max realtime priority", u64::MAX, u64::MAX, ""),
+        ("Max realtime timeout", u64::MAX, u64::MAX, "us"),
+    ];
+    let mut s = format!("{:<25} {:<20} {:<20} {:<10}\n", "Limit", "Soft Limit", "Hard Limit", "Units");
+    for (name, soft, hard, unit) in rows {
+        s.push_str(&format!("{name:<25} {:<20} {:<20} {unit:<10}\n", show(soft), show(hard)));
+    }
+    s
+}
+
+/// The descriptor `/proc/<rest>` names, when it is `<pid>/fd/<n>` (or
+/// `self/fd/<n>`) of a live process: where `stat` lands when it follows
+/// that magic link (the description itself, as Linux's `proc_fd_link`).
+pub(crate) fn fd_target<S: UserSpace>(l: &Linux<S>, me: Id, rest: &str) -> Option<(Id, i32)> {
+    let (pid, tail) = pid_path(l, me, rest)?;
+    let fd: i32 = tail.strip_prefix("fd/")?.parse().ok()?;
+    Some((pid, fd))
 }
 
 /// `readlink` under `/proc`.

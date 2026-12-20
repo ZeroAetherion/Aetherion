@@ -634,6 +634,12 @@ impl World {
             self.ctx.insert(tid, c);
         }
         self.pump();
+        // Every slot names a live description that counts it (cheap enough
+        // to run after every call but in the tests that fill a table).
+        if self.l.procs.values().map(|p| p.fds.len()).sum::<usize>() <= 4096 {
+            let bad = self.l.fd_audit();
+            assert!(bad.is_empty(), "descriptor references (file, refs, holders) after a call on {tid}: {bad:?}");
+        }
         out
     }
 
@@ -3942,5 +3948,7 @@ mod statfs;
 #[path = "tests_procself.rs"]
 mod procself;
 
+#[path = "tests_nofile.rs"]
+mod nofile;
 #[path = "tests_privmap.rs"]
 mod privmap;

@@ -152,9 +152,9 @@ fn kind_of(obj: &Obj) -> Option<(u8, &str)> {
     })
 }
 
-const STATE_VERSION: u8 = 5;
+const STATE_VERSION: u8 = 6;
 const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
-const MAX_FD: i32 = 1 << 16;
+const MAX_FD: i32 = crate::fdtable::NR_OPEN as i32;
 
 /// Process-wide state kept in a checkpoint (the `process` section).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +173,8 @@ struct ProcImage {
     mdwe: u8,
     /// `PR_SET_NO_NEW_PRIVS`.
     no_new_privs: bool,
+    /// `RLIMIT_NOFILE` (since `STATE_VERSION` 6).
+    nofile: crate::fdtable::NoFile,
     /// `membarrier` registrations.
     membarrier: u32,
     /// Signals pending for the process.
@@ -207,6 +209,8 @@ impl ProcImage {
         }
         w.u8(self.mdwe);
         w.u8(u8::from(self.no_new_privs));
+        w.u64(self.nofile.soft);
+        w.u64(self.nofile.hard);
         w.u32(self.membarrier);
         self.sigq.encode(&mut w);
         match &self.win32 {
@@ -254,6 +258,8 @@ impl ProcImage {
             1 => true,
             _ => return Err(EINVAL),
         };
+        let (soft, hard) = (r.u64().map_err(bad)?, r.u64().map_err(bad)?);
+        let nofile = crate::fdtable::NoFile::new(soft, hard).map_err(|_| EINVAL)?;
         let membarrier = r.u32().map_err(bad)?;
         let sigq = crate::asig::Queue::decode(&mut r)?;
         let win32 = match r.u8().map_err(bad)? {
@@ -286,6 +292,7 @@ impl ProcImage {
             actions,
             mdwe,
             no_new_privs,
+            nofile,
             membarrier,
             sigq,
             win32,
@@ -590,6 +597,7 @@ impl<S: UserSpace> Linux<S> {
             actions: p.actions.iter().collect(),
             mdwe: p.mdwe,
             no_new_privs: p.no_new_privs,
+            nofile: p.nofile,
             membarrier: p.membarrier,
             sigq: p.sigq.clone(),
             win32,
@@ -769,7 +777,8 @@ impl<S: UserSpace> Linux<S> {
         let new_mm = self.install_mm(mm);
         let p = self.procs.get_mut(&pid).expect("present");
         let old_mm = core::mem::replace(&mut p.mm, new_mm);
-        p.fds = inst.fds;
+        p.fds = inst.fds.iter().map(|(&k, &v)| (k, v)).collect();
+        p.nofile = inst.proc.nofile;
         p.cwd = inst.proc.cwd;
         p.umask = inst.proc.umask;
         p.comm = inst.proc.comm;
@@ -845,7 +854,8 @@ impl<S: UserSpace> Linux<S> {
         let proc = Proc {
             ppid: 0,
             mm,
-            fds: inst.fds,
+            fds: inst.fds.iter().map(|(&k, &v)| (k, v)).collect(),
+            nofile: inst.proc.nofile,
             cwd: inst.proc.cwd,
             exe: inst.proc.exe,
             cmdline: inst.proc.cmdline,
@@ -937,6 +947,7 @@ mod image_tests {
             actions: Vec::new(),
             mdwe: 0,
             no_new_privs: true,
+            nofile: crate::fdtable::NoFile { soft: 4096, hard: 65536 },
             membarrier: 0,
             sigq: crate::asig::Queue::default(),
             win32: None,
@@ -944,7 +955,7 @@ mod image_tests {
         let mut b = img.encode();
         assert_eq!(ProcImage::decode(&b), Ok(img.clone()));
         // The flag is one byte (the only one that differs): 0 and 1 decode.
-        let off = ProcImage { no_new_privs: false, ..img }.encode();
+        let off = ProcImage { no_new_privs: false, ..img.clone() }.encode();
         let diff: Vec<usize> = (0..b.len()).filter(|&i| b[i] != off[i]).collect();
         assert_eq!((off.len(), diff.len()), (b.len(), 1));
         let at = diff[0];
@@ -953,5 +964,11 @@ mod image_tests {
         assert_eq!(ProcImage::decode(&b), Err(EINVAL));
         b[at] = 0;
         assert_eq!(ProcImage::decode(&b).map(|p| p.no_new_privs), Ok(false));
+        // RLIMIT_NOFILE comes back, and limits Linux would refuse do not.
+        assert_eq!(ProcImage::decode(&img.encode()).map(|p| p.nofile), Ok(img.nofile));
+        for (soft, hard) in [(65537, 65536), (0, crate::fdtable::NR_OPEN + 1)] {
+            let bad = ProcImage { nofile: crate::fdtable::NoFile { soft, hard }, ..img.clone() }.encode();
+            assert_eq!(ProcImage::decode(&bad), Err(EINVAL), "{soft} / {hard}");
+        }
     }
 }

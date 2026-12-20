@@ -1,6 +1,6 @@
 # WoW64 compatibility — Ring-3 ABI
 
-Status: new in Aetherion v4.3.0. This document is the whole interface: a
+Status: new in Aetherion v4.3.0 (section 4: v4.3.3). This document is the whole interface: a
 client (Sovereign OS's `virtue-compat` processes, Wine 11 in pure WoW64 mode)
 can be written from it alone, without reading or linking any Aetherion crate.
 
@@ -269,3 +269,39 @@ Without `ENABLE`, every W+X request is `EACCES`, as before.
   not the largest one. There is no `oom_score_adj`.
 * `/proc/meminfo` and `sysinfo` report the machine's usable RAM
   (`MemTotal`) as before.
+
+## 4. Descriptor limits (PUI-51)
+
+New in v4.3.3. Before it, every process held at most 1024 descriptors and
+`setrlimit(RLIMIT_NOFILE)` changed nothing.
+
+* `RLIMIT_NOFILE` is per process, as on Linux: a soft limit and a hard
+  limit, read by `getrlimit` and `prlimit64` and set by `setrlimit` and
+  `prlimit64` (`prlimit64` may name any live process; pid 0 is the caller).
+* Defaults: soft **1024** (Linux's; `select`'s `FD_SETSIZE`), hard
+  **524288** (systemd's). wineserver raises its soft limit to the hard one
+  at start and so gets room for one descriptor per NT sync object.
+* Every process is uid 0 with `CAP_SYS_RESOURCE`, so either limit may be
+  raised or lowered, up to **1048576** (Linux's `fs.nr_open` default).
+  `EINVAL` when soft > hard, `EPERM` past 1048576 (`RLIM_INFINITY`
+  included). A bad buffer is `EFAULT` and changes nothing.
+* The soft limit bounds every call that picks or names a descriptor:
+  `EMFILE` when no number below it is free (`open`, `dup`, `pipe`,
+  `socket`, `accept`, `eventfd`, `memfd_create`, `/dev/ntsync` objects,
+  ...), `EBADF` for a `dup2` / `dup3` target at or past it, `EINVAL` for an
+  `F_DUPFD` minimum at or past it, `EINVAL` for a `poll` with more entries.
+  A descriptor received over `SCM_RIGHTS` that does not fit is dropped and
+  `MSG_CTRUNC` set, as on Linux.
+* Lowering a limit closes nothing: descriptors above it stay usable; new
+  ones fail.
+* `fork`, `clone` and `vfork` children inherit the limits, `execve` keeps
+  them, checkpoints carry them. `/proc/<pid>/limits` shows them in Linux's
+  layout.
+* `/proc/<pid>/fd/N` is a link: `lstat` says so, `readlink` names the
+  description (a path, `pipe:[N]`, `socket:[N]`, `/memfd:NAME (deleted)`,
+  `anon_inode:[eventfd]`, `anon_inode:[eventpoll]`, `/dev/ntsync`,
+  `anon_inode:ntsync`, ...), and `stat` / `statfs` follow it to the
+  description itself (`fstat`'s inode and type), as on Linux.
+* **Deviation:** the other resources read as before (`RLIMIT_STACK` the
+  initial stack, the rest `RLIM_INFINITY`); a new value for them is checked
+  (`EINVAL` when soft > hard) and has no effect.

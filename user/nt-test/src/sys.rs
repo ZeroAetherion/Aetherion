@@ -54,6 +54,11 @@ mod nr {
     pub const RECVMSG: u64 = 47;
     pub const STATFS: u64 = 137;
     pub const FSTATFS: u64 = 138;
+    pub const FCNTL: u64 = 72;
+    pub const GETRLIMIT: u64 = 97;
+    pub const SETRLIMIT: u64 = 160;
+    pub const DUP3: u64 = 292;
+    pub const PRLIMIT64: u64 = 302;
 }
 
 /// One raw system call. Private: every caller in this module passes only
@@ -511,6 +516,76 @@ pub fn recv_fd(sock: &impl AsRawFd) -> Result<OwnedFd, Errno> {
         return Err(EINVAL);
     }
     Ok(adopt(ctl[2] & 0xffff_ffff))
+}
+
+/// Receive one byte on `sock` with room for one descriptor
+/// (`MSG_CMSG_CLOEXEC`): the descriptor if one arrived, and whether the
+/// kernel set `MSG_CTRUNC` (it dropped one: a full descriptor table).
+pub fn recv_fd_or_truncated(sock: &impl AsRawFd) -> Result<(Option<OwnedFd>, bool), Errno> {
+    const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+    const MSG_CTRUNC: u64 = 0x8;
+    let mut byte = [0u8; 1];
+    let iov = [byte.as_mut_ptr() as u64, 1];
+    let mut ctl = [0u64; 3];
+    let mut msg = [0u64, 0, iov.as_ptr() as u64, 1, ctl.as_mut_ptr() as u64, 24, 0];
+    let n = ret(raw(nr::RECVMSG, [sock.as_raw_fd() as u64, msg.as_mut_ptr() as u64, MSG_CMSG_CLOEXEC, 0, 0, 0]))?;
+    if n != 1 {
+        return Err(EINVAL);
+    }
+    let truncated = msg[6] & MSG_CTRUNC != 0;
+    if msg[5] >= 20 && ctl[0] == 20 && ctl[1] == 1 | (1 << 32) {
+        Ok((Some(adopt(ctl[2] & 0xffff_ffff)), truncated))
+    } else {
+        Ok((None, truncated))
+    }
+}
+
+/// `RLIMIT_NOFILE` by `getrlimit`: (soft, hard).
+pub fn getrlimit_nofile() -> Result<(u64, u64), Errno> {
+    let mut b = [0u64; 2];
+    ret(raw(nr::GETRLIMIT, [NOFILE, b.as_mut_ptr() as u64, 0, 0, 0, 0]))?;
+    Ok((b[0], b[1]))
+}
+
+/// `setrlimit(RLIMIT_NOFILE, {soft, hard})` (the kernel only reads it).
+pub fn setrlimit_nofile(soft: u64, hard: u64) -> Result<(), Errno> {
+    let b = [soft, hard];
+    ret(raw(nr::SETRLIMIT, [NOFILE, b.as_ptr() as u64, 0, 0, 0, 0])).map(drop)
+}
+
+/// `prlimit64(pid, RLIMIT_NOFILE, new, &old)`: the limits before.
+pub fn prlimit_nofile(pid: u32, new: Option<(u64, u64)>) -> Result<(u64, u64), Errno> {
+    let n = new.map(|(s, h)| [s, h]);
+    let newp = n.as_ref().map_or(0, |b| b.as_ptr() as u64);
+    let mut old = [0u64; 2];
+    ret(raw(nr::PRLIMIT64, [u64::from(pid), NOFILE, newp, old.as_mut_ptr() as u64, 0, 0]))?;
+    Ok((old[0], old[1]))
+}
+
+const NOFILE: u64 = 7;
+
+/// Whether descriptor number `fd` is open (`fcntl(F_GETFD)` answers).
+pub fn fcntl_open(fd: i32) -> bool {
+    const F_GETFD: u64 = 1;
+    ret(raw(nr::FCNTL, [fd as u32 as u64, F_GETFD, 0, 0, 0, 0])).is_ok()
+}
+
+/// `dup3(fd, to, O_CLOEXEC)` onto a number that is **free** (`EEXIST`
+/// otherwise, checked first with `F_GETFD`): the new descriptor, owned.
+/// Never onto a taken number, so no descriptor owned elsewhere is closed.
+/// (Single-threaded callers only: no other thread opens one meanwhile.)
+pub fn dup_to(fd: &impl AsRawFd, to: i32) -> Result<OwnedFd, Errno> {
+    const F_GETFD: u64 = 1;
+    const O_CLOEXEC: u64 = 0o2000000;
+    const EBADF: Errno = 9;
+    const EEXIST: Errno = 17;
+    match ret(raw(nr::FCNTL, [to as u32 as u64, F_GETFD, 0, 0, 0, 0])) {
+        Err(EBADF) => {}
+        Ok(_) => return Err(EEXIST),
+        Err(e) => return Err(e),
+    }
+    let n = ret(raw(nr::DUP3, [fd.as_raw_fd() as u64, to as u32 as u64, O_CLOEXEC, 0, 0, 0]))?;
+    Ok(adopt(n))
 }
 
 /// A read-only shared mapping (`PROT_READ`, e.g. a mesh lane's receive

@@ -59,8 +59,6 @@ pub mod ev {
     pub const ET: u32 = 1 << 31;
 }
 
-/// Descriptors per process.
-pub const MAX_FDS: i32 = 1024;
 /// `AT_FDCWD`.
 pub const AT_FDCWD: i32 = -100;
 /// Most bytes moved by one read/write call.
@@ -92,17 +90,16 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// Install `file` (one reference, already counted) at the lowest free
-    /// descriptor `>= min`.
+    /// descriptor `>= min`: `EMFILE` at or past the soft `RLIMIT_NOFILE`.
     pub(crate) fn install(&mut self, pid: Id, file: u64, cloexec: bool, min: i32) -> Result<i32, Errno> {
         let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
-        let mut fd = min.max(0);
-        while p.fds.contains_key(&fd) {
-            fd += 1;
-        }
-        if fd >= MAX_FDS {
+        let fd = p.fds.lowest_free(min);
+        if fd >= p.nofile.end() {
             return Err(EMFILE);
         }
         p.fds.insert(fd, Fd { file, cloexec });
+        let held = p.fds.len() as u64;
+        self.stats.fds_peak = self.stats.fds_peak.max(held);
         Ok(fd)
     }
 
@@ -385,6 +382,26 @@ impl<S: UserSpace> Linux<S> {
             _ => (magic::ANON_INODE, (PAGE, 0, 0, 0)),
         };
         Ok(statfs_buf(magic, counts))
+    }
+
+    /// `stat` of a path `path_at` resolved: as [`Linux::stat_path`], but a
+    /// followed `/proc/<pid>/fd/<n>` is that process's description, as
+    /// `fstat` of it (a pipe is a FIFO, a file its volume object, an anon
+    /// inode `0600` with no type), as on Linux. `ENOENT` once it is closed.
+    pub(crate) fn stat_followed<H: Host<Space = S>>(
+        &mut self,
+        host: &mut H,
+        pid: Id,
+        path: &str,
+        follow: bool,
+    ) -> Result<StatBuf, Errno> {
+        if follow
+            && let Ok(Route::Proc(rest)) = vfs::route(path)
+            && let Some((owner, fd)) = procfs::fd_target(self, pid, &rest)
+        {
+            return self.fstat_file(host, owner, fd).map_err(|e| if e == EBADF { ENOENT } else { e });
+        }
+        self.stat_path(host, pid, path)
     }
 
     /// Metadata of a normalised path, as process `pid` sees it.
@@ -1254,7 +1271,9 @@ impl<S: UserSpace> Linux<S> {
     }
 
     /// `dup` / `dup2` / `dup3` / `F_DUPFD`: `to` exact (closing what is
-    /// there) or the lowest free `>= min`.
+    /// there) or the lowest free `>= min`. Both are bounded by the soft
+    /// `RLIMIT_NOFILE`, as on Linux: a `to` at or past it is `EBADF`, a
+    /// `min` `EINVAL`, and no free number below it `EMFILE`.
     pub(crate) fn dup<H: Host<Space = S>>(
         &mut self,
         host: &mut H,
@@ -1265,8 +1284,9 @@ impl<S: UserSpace> Linux<S> {
         cloexec: bool,
     ) -> Result<i32, Errno> {
         let file = self.fd(pid, fd)?;
+        let end = self.procs.get(&pid).ok_or(ESRCH)?.nofile.end();
         if let Some(t) = to {
-            if !(0..MAX_FDS).contains(&t) {
+            if !(0..end).contains(&t) {
                 return Err(EBADF);
             }
             if t == fd {
@@ -1276,10 +1296,13 @@ impl<S: UserSpace> Linux<S> {
                 self.close_fd(host, pid, t)?;
             }
             self.files.get_mut(&file).expect("open").refs += 1;
-            self.procs.get_mut(&pid).ok_or(ESRCH)?.fds.insert(t, Fd { file, cloexec });
+            let p = self.procs.get_mut(&pid).ok_or(ESRCH)?;
+            p.fds.insert(t, Fd { file, cloexec });
+            let held = p.fds.len() as u64;
+            self.stats.fds_peak = self.stats.fds_peak.max(held);
             return Ok(t);
         }
-        if !(0..MAX_FDS).contains(&min) {
+        if !(0..end).contains(&min) {
             return Err(EINVAL);
         }
         self.files.get_mut(&file).expect("open").refs += 1;
@@ -1693,5 +1716,42 @@ fn sys_perm(kind: Kind) -> Option<u16> {
         Kind::File => Some(0o444),
         Kind::Dir => Some(0o555),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+impl<S: UserSpace> Linux<S> {
+    /// Every descriptor names a live description, and every description
+    /// has exactly as many references as there are holders of it: slots,
+    /// descriptions in flight on a socket, checkpoint holds (Win32 handles
+    /// add their own). The discrepancies, as `(file, refs, holders)`.
+    pub(crate) fn fd_audit(&self) -> Vec<(u64, usize, usize)> {
+        let mut held: alloc::collections::BTreeMap<u64, usize> = alloc::collections::BTreeMap::new();
+        for p in self.procs.values() {
+            for f in p.fds.values() {
+                *held.entry(f.file).or_default() += 1;
+            }
+        }
+        for s in self.unix.socks.values() {
+            for m in &s.rx {
+                for &f in &m.fds {
+                    *held.entry(f).or_default() += 1;
+                }
+            }
+        }
+        for v in self.holds.values() {
+            for &f in v {
+                *held.entry(f).or_default() += 1;
+            }
+        }
+        let mut bad = Vec::new();
+        for (&f, &n) in &held {
+            match self.files.get(&f) {
+                None => bad.push((f, 0, n)),
+                Some(of) if of.refs < n => bad.push((f, of.refs, n)),
+                _ => {}
+            }
+        }
+        bad
     }
 }
