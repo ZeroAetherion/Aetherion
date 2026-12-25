@@ -1,3 +1,14 @@
+// The table `HID_KEYBOARD` in this file is taken from `hid_keyboard` in the Linux file
+// drivers/hid/hid-input.c (GPL-2.0-or-later, used here under version 2), whose notice is:
+//
+//   Copyright (c) 2000-2001 Vojtech Pavlik
+//   Copyright (c) 2006-2010 Jiri Kosina
+//
+// Converted to Rust and changed (unknown keys are 0) by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other kernel files.
+
 //! HID input: boot keyboard reports diffed into key presses and
 //! releases (Linux key codes, the codes `ophanim-attest` batches carry),
 //! mouse reports (boot layout, or the layout of the mouse's report

@@ -1473,6 +1473,60 @@ const COMPAT_EXPECT: &[&str] = &[
     BOOT_COMPLETE,
 ];
 
+const CUTMAP_EXPECT: &[&str] = &[
+    "nt-test: cutmap: 262144 bytes mapped r-x, cut to 4196: its bytes and zeros in 2 pages, SIGBUS past them",
+    "selftest: cutmap run 1: nt-test cutmap exit 0",
+    "selftest: cutmap run 2: nt-test cutmap exit 0",
+    "selftest: cutmap run 3: nt-test cutmap exit 0",
+    "selftest: cutmap third run left every count as the second: zero leaks",
+    "selftest: cutmap OK",
+    BOOT_COMPLETE,
+];
+
+/// A file cut under a mapping of it, on the Linux userland behind the IOMMU
+/// `qemu` adds. A boot of its own: a kernel that trusts the size the file
+/// had stops here.
+const fn cutmap_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest { feature: "cutmap", expect: CUTMAP_EXPECT, reboot_expect: &[], ..linux_case(name, qemu, false) }
+}
+
+const VANISH_EXPECT: &[&str] = &[
+    "nt-test: vanish control: without a failure A keeps its file and B has its own",
+    "selftest: vanish control run 1: every file stayed its owner's",
+    "selftest: vanish control run 2: every file stayed its owner's",
+    "selftest: vanish control run 3: every file stayed its owner's",
+    "selftest: vanish control third run left every count as the second: zero leaks",
+    "nt-test: vanish dirs: A's old descriptor answers ENOENT, B's file is its own",
+    "selftest: vanish dirs run 1: every file stayed its owner's",
+    "selftest: vanish dirs run 2: every file stayed its owner's",
+    "selftest: vanish dirs run 3: every file stayed its owner's",
+    "selftest: vanish dirs third run left every count as the second: zero leaks",
+    "nt-test: vanish landlock: A's old descriptor answers ENOENT, B's file is its own",
+    "selftest: vanish landlock run 1: every file stayed its owner's",
+    "selftest: vanish landlock run 2: every file stayed its owner's",
+    "selftest: vanish landlock run 3: every file stayed its owner's",
+    "selftest: vanish landlock third run left every count as the second: zero leaks",
+    "nt-test: vanish damaged: A's old descriptor answers ENOENT, B's file is its own",
+    "selftest: vanish damaged run 1: every file stayed its owner's",
+    "selftest: vanish damaged run 2: every file stayed its owner's",
+    "selftest: vanish damaged run 3: every file stayed its owner's",
+    "selftest: vanish damaged third run left every count as the second: zero leaks",
+    "nt-test: vanish cache: while A lives its mapping is its own and so is B's file",
+    "nt-test: vanish cache: after A's end all 100 bytes of B's file are its own, `mine` is gone",
+    "selftest: vanish cache run 1: every file stayed its owner's",
+    "selftest: vanish cache run 2: every file stayed its owner's",
+    "selftest: vanish cache run 3: every file stayed its owner's",
+    "selftest: vanish cache third run left every count as the second: zero leaks",
+    "selftest: vanish OK",
+    BOOT_COMPLETE,
+];
+
+/// Files undone by a failed change of the volume (no room, a damaged
+/// block): never the next file anybody creates.
+const fn vanish_case(name: &'static str, qemu: &'static [&'static str]) -> SelfTest {
+    SelfTest { feature: "vanish", expect: VANISH_EXPECT, reboot_expect: &[], ..linux_case(name, qemu, false) }
+}
+
 /// WoW64 compatibility (PUI-41..43): the Linux userland on NVMe behind the
 /// IOMMU `qemu` adds, 4 GiB of RAM (more than the old 2 GiB per-process
 /// cap can hold).
@@ -2681,6 +2735,10 @@ const SELFTESTS: &[SelfTest] = &[
     linux_case("linux-4level", &["-device", "intel-iommu,intremap=on"], true),
     compat_case("compat", &["-device", "intel-iommu,intremap=on"]),
     compat_case("compat-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
+    vanish_case("vanish", &["-device", "intel-iommu,intremap=on"]),
+    vanish_case("vanish-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
+    cutmap_case("cutmap", &["-device", "intel-iommu,intremap=on"]),
+    cutmap_case("cutmap-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"]),
     ramroot_case("ramroot", &["-device", "intel-iommu,intremap=on"], true),
     ramroot_case("ramroot-amd", &["-device", "amd-iommu,dma-remap=on,intremap=on"], false),
     gpu_case("gpu", &["-device", "intel-iommu,intremap=on", "-device", GPU_DEVICE]),
@@ -3108,7 +3166,8 @@ fn check_selftest(case: &SelfTest, code: Option<i32>, log: &str, la57: bool) -> 
     problems
 }
 
-/// `(year, month, day)` of day `z` since 1970-01-01 (proleptic Gregorian).
+/// `(year, month, day)` of day `z` since 1970-01-01 (proleptic Gregorian), after the formulas Howard Hinnant
+/// donated to the public domain (<https://howardhinnant.github.io/date_algorithms.html>).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -3337,6 +3396,7 @@ fn selftest(opts: &Opts) -> Result {
         let wav = (case.feature == "audio").then(|| logs.join(format!("{}.wav", case.name)));
         if let Some(w) = &wav {
             let _ = fs::remove_file(w);
+            let _ = fs::remove_file(audio::trace_path(w));
             qemu_extra.extend(audio::qemu_args(w));
         }
         if case.hid_input {
@@ -3461,6 +3521,25 @@ fn selftest(opts: &Opts) -> Result {
                     problems.push(format!("PCR 8: the kernel measured {logged}.., the ELF gives {}", hex(&pcr)))
                 }
                 Err(e) => problems.push(format!("PCR 8 from the kernel ELF: {e}")),
+            }
+        }
+        // Audio QEMU itself threw away is missing from the recording: that
+        // run is not judged. It never counts as passed.
+        if let Some(w) = &wav {
+            let trace = audio::trace_path(w);
+            match fs::read_to_string(&trace).map_err(|e| e.to_string()).and_then(|t| audio::emulator_drops(&t)) {
+                Ok(0) => {}
+                Ok(n) => {
+                    let e = fs::read(w)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| audio::verify(&b, audio::xruns(&log).unwrap_or(0)))
+                        .unwrap_or_else(|e| e);
+                    problems.push(format!(
+                        "NOT JUDGED: QEMU threw away its audio buffer {n} time(s) (hda_audio_overrun in {}); {e}",
+                        trace.display()
+                    ));
+                }
+                Err(e) => problems.push(format!("QEMU's audio trace: {e} ({})", trace.display())),
             }
         }
         // QEMU has exited: the recording is complete on disk.

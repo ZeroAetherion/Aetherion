@@ -908,6 +908,9 @@ crates/cherub-fs        safe AetherionFS: pure-Rust BLAKE3 (hash/keyed/derive_ke
                         orphans (`unlink_with` / `rename_with`: a file whose last name goes while
                         `held` keeps its records, `nlink` 0, until `release`; in memory only, a mount
                         sweeps unnamed objects a crash left; rollback / restore_subtree reconcile;
+                        an object number names one object for as long as the volume is mounted:
+                        `abort` never sets `next_object` back, whatever else it undoes, because
+                        descriptors, capabilities and page caches still name what vanished;
                         the service holds an object while any `Object::File` capability names it,
                         `Volume::reopen` mints a second one by object, `close` / `sync` release);
                         restore_subtree (rewind one directory from a snapshot; names outside it kept,
@@ -1029,7 +1032,7 @@ crates/ophanim-snap     safe process checkpoints (host-tested): image.rs = Check
                         id/address/protection + a manifest MAC), bounds-checked to_bytes/from_bytes; wire.rs =
                         Writer/Reader; service.rs = snap.* intents (Snap / Checkpoint capabilities, audited) +
                         the Table of live checkpoints (budget charge, sweep on revocation)
-crates/virtue-win32     safe clean-room Win32/NT hot paths (host-tested): names.rs (strict DLL/symbol/hint/NT
+crates/virtue-win32     safe independently written Win32/NT hot paths (host-tested): names.rs (strict DLL/symbol/hint/NT
                         path validation), nt.rs (NTSTATUS, access masks, page protections), registry.rs =
                         Win32Registry (symbol table of natives + promoted shims: Binding::{Native, Shim, Missing,
                         Unavailable}), handles.rs (handle table: each handle a capability derived from the
@@ -1267,7 +1270,10 @@ user/nt-test            static musl Ring-3 test of the Windows primitives (ntsyn
                         /dev/aetherion-audio (endpoints, a playback stream of the Ring-3 voice through
                         the mapped ring with period reads, the mapping refusals, capture, children
                         with and without kind 17's EXECUTE; `ro`: a reader opens no stream;
-                        src/audio.rs, safe); the `big`
+                        src/audio.rs, safe), `vanish VARIANT`: files undone by a failed change of
+                        the volume and the next file another program creates (src/vanish.rs, safe),
+                        `cutmap`: a file cut under an r-x mapping of it (src/cutmap.rs, safe;
+                        `sys::Mapping::private_exec`); the `big`
                         feature build is `/bin/ntbig`: a 128 MiB program (src/big.rs, safe) paged in on
                         demand, `fork` + `wait4` wrappers in sys.rs); the one unsafe user program
                         (src/sys.rs only, see rule 1); no dependencies
@@ -1329,7 +1335,11 @@ cargo xtask run [--headless] [--no-kvm] [--memory 4G] [--no-la57] [--no-x2apic] 
                                # from a usb-storage stick on qemu-xhci instead of the ISO; --no-x2apic:
                                # -cpu ...,-x2apic, the xAPIC MMIO fallback as on AGESA desktops)
 cargo xtask run --selftest ud  # one self-test build interactively (adds isa-debug-exit)
-cargo xtask run --headless --linux  # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init
+cargo xtask run --headless --linux -- -machine kernel-irqchip=split
+                               # + NVMe (VT-d) with a fresh Linux userland: boots /sbin/init. Tested with
+                               # QEMU 10.2.0 and KVM on WSL2: without the option after `--` QEMU refuses
+                               # to start there (known tool defect: `--linux` adds `intremap=on` itself,
+                               # after xtask's check for it)
                                # (namespace 2 = a 16 MiB lane.img served to /dev/nvme-lane, namespace 3 =
                                # a 16 MiB kv.img, the KV cold tier: with a GPU attached, kv + accel start)
 cargo xtask disk [PATH]        # build user/linux-test + user/nt-test + user/musl-dyn, write target/aetherion/linux.img
@@ -1561,6 +1571,23 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # at a varying distance, all below 2^47 - 4096; MAP_32BIT in [1, 2) GiB;
                                # ADDR_NO_RANDOMIZE: two execve with one layout, the PIE at DYN_BASE; the
                                # third leaving every count as the second); 240 s limit),
+                               # vanish/vanish-amd (Linux image under VT-d/AMD-Vi: a program confined to
+                               # one directory keeps a new file open while a change of the volume fails
+                               # (no room, a damaged block), another creates the next file: the old
+                               # descriptor answers ENOENT, a mapping of the vanished file stays its
+                               # own, the other file is its owner's byte for byte, before and after the
+                               # first one exits; a control without a failure; 5 variants of 3 runs, the
+                               # third leaving every count as the second and the second as the first (a
+                               # count after every run, each after exactly two collections; an unequal one is
+                               # never counted again): owned frames, heap blocks and claimed granules, kernel
+                               # frames beyond the heap's pages, and page tables less the last-level ones
+                               # that back the heap's mapped 2 MiB stretches (counted from the live mapping:
+                               # where the same blocks lie may differ); idle, stranded and unbacked heap
+                               # pages must be none. Not seen: a loss in run 1 only, and memory given back
+                               # only by a third or fourth collection),
+                               # cutmap/cutmap-amd (Linux image under VT-d/AMD-Vi, a boot of its own: a
+                               # file mapped r-x and cut: its bytes, zeros to the end of its last page,
+                               # SIGBUS past it; 3 runs, the third leaving every count as the second),
                                # kaslr (the same image booted twice, a third time if both slides are
                                # equal: page-aligned slides below 2^31, at least two different, every
                                # boot's PCR 8 = the ELF's; in the kernel: the normalized digest is the
@@ -1651,7 +1678,10 @@ cargo xtask selftest [CASE..]  # boot each self-test, check dump + exit code (--
                                # stream; 3 detach/attach runs, the third leaving every count as the second;
                                # afterwards xtask reads the recording: every frame is silence or one of the two
                                # voices (nothing of the firewall's page), and with no underrun reported both
-                               # voices are complete and in order in all three runs),
+                               # voices are complete and in order in all three runs; QEMU's own trace
+                               # (<case>.trace) must show the playbacks and no `hda_audio_overrun`: a run in
+                               # which QEMU dropped its buffer FAILs as "NOT JUDGED", never passes and is
+                               # never repeated by xtask),
                                # hub/hub-amd (Linux image under VT-d/AMD-Vi + qemu-xhci with a usb-hub on root
                                # port 1 and usb-kbd + usb-mouse on its ports 1 and 2: the hub Configured with its
                                # status-change endpoint running and the Hub + port count given, the devices at
@@ -1771,7 +1801,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   and put the access direction in non-spec bits. VT-d serves cached translations without
   logging permission faults. Same-vector IPIs coalesce while pending (one IRR bit).
   amd-iommu remaps interrupts only with `intremap=on`, which under KVM needs `-machine
-  kernel-irqchip=split` (xtask adds it whenever an `intremap=on` IOMMU is on the command line; every
+  kernel-irqchip=split` (xtask adds it when the arguments after `--`, or a self-test's, name an
+  `intremap=on` IOMMU, but not for the one `run --linux` adds itself: pass it by hand there; every
   AMD self-test uses it, so the drivers run on remapped MSI / MSI-X as on the target board). Its
   remapping is per DTE (no control-register enable), unchecked against IntTabLen, logs nothing for
   a blocked interrupt, and attributes a DMA write into the MSI window to the I/O APIC's requester
@@ -1793,15 +1824,18 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
   bounce-buffered).
   QEMU's `intel-hda` (GCAP 0x4401: 4 input then 4 output stream descriptors, so output stream ids
   start at 4; 256-entry CORB / RIRB; MSI) holds the CORB back once `RINTCNT` responses are
-  unacknowledged, moves no data while a stream's buffer-completion status is unacknowledged, and
-  **keeps `LPIB` across a stream reset and a stop, clearing it only when RUN is set**
+  unacknowledged (its data transfers do not wait for a stream's buffer-completion status in 10.2.0:
+  a late guest loses laps, it does not hold the device up), and **keeps `LPIB` across a stream reset
+  and a stop, clearing it only when RUN is set**
   (`intel_hda_parse_bdl`): a start baseline read from the register credited a reused descriptor
   most of a ring it never played (frames written over unplayed ones, no underrun reported; the
   recording showed it). The driver therefore starts every stream at position 0 after its stream
   reset and clears the position-buffer entry, never reading `LPIB` for the baseline. Its codecs
   (`hda-output` 1af4:0012, `hda-duplex` 1af4:0022) are 16-bit only, pace transfers with a timer
   against a 2048-frame buffer, and **drop what they still buffer when a stream stops**: a player
-  ends with a tail of silence and stops inside it. The `wav` audiodev needs
+  ends with a tail of silence and stops inside it. When QEMU's audio timer runs about 25 ms late
+  (a busy host) that buffer is full and QEMU drops all of it (`hda_audio_overrun`), unseen by the
+  guest: run the audio cases on an idle machine. The `wav` audiodev needs
   `out.frequency=48000,out.channels=2,out.format=s16` (it defaults to 44.1 kHz and would
   resample); the `none` one captures silence in real time. A blocked stream DMA read plays zeros.
   With a NIC attached, OVMF tries a PXE boot before the CD unless the CD is boot entry 0 (under KVM
@@ -2018,6 +2052,9 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     `Deferred` (freed with `LINUX` dropped), so between-run counts never depend on how many fills
     overlapped. `linux::wait` reaps through `with_linux` so that happens before it returns. A pinned chunk whose digest no longer matches (the file changed)
     fails: `SIGBUS` (`BUS_ADRERR`) on a fault, `EFAULT` on a copy. File mmaps have no digests.
+    A file may be cut while it is mapped, so a fill never trusts the size the file had: a page
+    whose bytes are gone fails if it is the first of its request, and ends the fill before it
+    otherwise (it is asked for again when it is touched).
     Non-executable `MAP_PRIVATE` file mappings are views of the page cache (PUI-50: see the
     Shared memory bullet); only executable ones and files the cache refuses take the
     paths here.
@@ -2030,13 +2067,17 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
     later), adding WRITE makes it private, `fork` copies private pages only (the child fills its
     own clean pages). The limits bound the bookkeeping (one map entry per page in the `Mm` and in
     the frame's regions: about 1% of the memory tracked), RAM is the real limit: **the kernel's
-    frame reserve** (`cherub_mm::user_reserve_frames`: 1/32 of usable RAM, 8..256 MiB) is never
-    given to user pages (`KSpace::alloc_page` -> `ENOMEM`, counted in `linux::user_reserve_stats`),
-    so Ring 3 cannot starve the heap, page tables or drivers. A Ring-3 page fault that finds no
-    page (the reserve, or `MAX_PAGES`) first sleeps and retries (`Step::Wait`, 10 ms, for up to
+    frame reserve** (`cherub_mm::user_reserve_frames`: 1/32 of usable RAM, 8..256 MiB) is
+    checked in `KSpace::alloc_page` (-> `ENOMEM`, counted in `linux::user_reserve_stats`). It is a
+    mitigation, not a guarantee: never state that Ring 3 cannot exhaust the kernel's memory
+    (`SECURITY.md`, "Known limits"). A Ring-3 page fault that finds no page for new private memory
+    (the reserve, or `MAX_PAGES`) first sleeps and retries (`Step::Wait`, 10 ms, for up to
     `OOM_GRACE_NS` = 2 s: a dying process's memory is released and scrubbed after `LINUX` drops),
     then is Linux's **OOM kill**: SIGKILL, logged `out of memory`, no handler
-    (`Stats::oom_kills`, `oom_waits`). A kernel copy that finds none answers `ENOMEM`.
+    (`Stats::oom_kills`, `oom_waits`). A kernel copy that finds none answers `ENOMEM`. A fill
+    (file bytes) that gets no page does not wait and is no OOM kill: the page is marked failed
+    (`SIGBUS` on a fault, which ends the process unless it handles the signal; `EFAULT` on a
+    copy). A signal frame that gets none ends the process with SIGSEGV.
   - A pinned program's file cannot be opened for writing or `O_TRUNC` nor truncated while it
     runs (`ETXTBSY`). Unlink and rename over a mapped file first fill every page of it in every
     address space (`before_removal`: a stat job, then fills; `EMMWAIT` blocks while a fork has
@@ -2958,8 +2999,8 @@ Self-test logs: `target/aetherion/selftest/<case>.log` (second boots: `<case>-re
 - Toolchain is pinned in `rust-toolchain.toml`; bump it deliberately in its own change.
 
 ## Dev environment (current)
-Ubuntu 26.04 on WSL2 · QEMU 10.2 · OVMF at `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd`
-· xorriso 1.5.6 · Limine 8.7.0 · musl-dev 1.2.5 (`/usr/lib/x86_64-linux-musl/libc.so`: every Linux
+Ubuntu 24.04 LTS on WSL2 · QEMU 10.2 · OVMF at `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd`
+· xorriso 1.5.6 · Limine 8.7.0 · musl-dev 1.2.4 (`/usr/lib/x86_64-linux-musl/libc.so`: every Linux
 image ships it as ld-musl for `/bin/musl-dyn`; `sudo apt install musl-dev`, or point `MUSL_LIB` at a
 directory holding a musl `libc.so`). If `/dev/kvm` is not accessible xtask falls back to
 TCG (`-cpu max`); fix with `sudo usermod -aG kvm $USER` then `wsl --shutdown`.

@@ -135,6 +135,12 @@ pub fn run() {
     #[cfg(feature = "selftest-compat")]
     crate::linuxtest::compat();
 
+    #[cfg(feature = "selftest-vanish")]
+    crate::linuxtest::vanish();
+
+    #[cfg(feature = "selftest-cutmap")]
+    crate::linuxtest::cutmap();
+
     #[cfg(feature = "selftest-gpu")]
     crate::gputest::run();
 

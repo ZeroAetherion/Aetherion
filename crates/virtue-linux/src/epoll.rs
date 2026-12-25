@@ -1,3 +1,14 @@
+// The flag sets `PRIVATE` and `EXCLUSIVE_OK` in this file and the check of `EPOLLEXCLUSIVE` follow
+// the Linux file fs/eventpoll.c (GPL-2.0-or-later, used here under version 2). How much of them is
+// more than the interface itself is not settled; the notice is given in any case:
+//
+//   Copyright (C) 2001,...,2009 Davide Libenzi
+//
+// Rewritten in Rust and changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other kernel files.
+
 //! epoll instances: `epoll_create1`, `epoll_ctl`, `epoll_wait` /
 //! `epoll_pwait`, as Linux runs them.
 //!

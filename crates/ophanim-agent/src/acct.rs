@@ -1,3 +1,10 @@
+// `LoadAvg::sample` in this file, with its constants, is taken from `calc_load` in the Linux file
+// include/linux/sched/loadavg.h (GPL-2.0-only; that file carries no copyright line).
+// Converted to Rust and changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other kernel files.
+
 //! CPU-time accounting (host-tested): what `/proc/stat`, `/proc/<pid>/stat`,
 //! `getrusage`, `times` and the CPU-time clocks report.
 //!

@@ -1,3 +1,15 @@
+// The bring-up in this file is derived from the Linux driver r8169
+// (drivers/net/ethernet/realtek/r8169_main.c and r8169_phy_config.c), whose notice is:
+//
+//   Copyright (c) 2002 ShuChen <shuchen@realtek.com.tw>
+//   Copyright (c) 2003 - 2007 Francois Romieu <romieu@fr.zoreil.com>
+//   Copyright (c) a lot of people too. Please respect their work.
+//
+// Rewritten in Rust and changed for Aetherion by the Aetherion project, December 2026.
+// The license of that code is GPL-2.0-only: see "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other kernel files.
+
 //! Realtek RTL8125 2.5GbE driver (PCIe 10ec:8125, also sold as Killer
 //! E3000 10ec:3000).
 //!

@@ -1,3 +1,18 @@
+// `fpe_code` in this file, and the two expressions `classify` calls it with, are taken from
+// `fpu__exception_code` in the Linux file arch/x86/kernel/fpu/core.c (GPL-2.0-only), whose
+// notice is:
+//
+//   Copyright (C) 1994 Linus Torvalds
+//
+//   Pentium III FXSR, SSE support
+//   General FPU state handling cleanups
+//     Gareth Hughes <gareth@valinux.com>, May 2000
+//
+// Converted to Rust and changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other kernel files.
+
 //! Signal handlers, masks and alternate stacks, and Syscall User Dispatch.
 //!
 //! Handlers run for asynchronous signals (`kill`, `tgkill`, the terminal,

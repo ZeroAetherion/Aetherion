@@ -1,5 +1,5 @@
 //! NT constants: status codes, page protections, allocation types, access
-//! masks and file dispositions (the documented values; clean room).
+//! masks and file dispositions (the documented values).
 
 /// `NTSTATUS` values the dispatcher returns.
 pub mod status {

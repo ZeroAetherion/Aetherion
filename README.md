@@ -6,12 +6,20 @@ Created by Bobby "Zero" Spicer.
 
 > **License:** the kernel is `GPL-2.0-only` **with the Syscall, User-Space & Firmware Boundary
 > Exception**: apps, games, anti-cheat clients, user-space drivers, device firmware and sandboxed
-> Wasm modules that use Aetherion through its documented interfaces are not derived works.
+> Wasm modules that use Aetherion through its documented interfaces are not treated as derived works
+> by Aetherion's copyright holders. They can say this for their own work only: a few parts of the
+> kernel are by others, some of them derived from Linux, and keep their own terms.
 > `cherub-crypto`, `ophanim-attest` and `user/` are `MIT OR Apache-2.0`. GitHub's badge shows
 > only the GPL-2.0 base; the full terms are in **[LICENSING.md](LICENSING.md)**.
 
-Aetherion is a new kernel written from scratch in Rust for x86-64. It is not Linux, not a Unix
-derivative and not a microkernel wrapper around either. It is a *framekernel*: one small crate,
+> **Warning:** Aetherion is research software with known persistence limitations. Stored data can be
+> lost or damaged without an error message. Aetherion must not hold the only copy of important data:
+> see "Known limits" in [SECURITY.md](SECURITY.md).
+
+Aetherion is a new kernel written in Rust for x86-64. It is not Linux, not a Unix
+derivative and not a microkernel wrapper around either. Some parts are derived from Linux, among
+them the bring-up of one network controller and a table of keyboard codes: see
+[LICENSING.md](LICENSING.md#third-party-material). Aetherion is a *framekernel*: one small crate,
 `seraph-frame`, holds every line of `unsafe` code (page tables, interrupts, DMA, context
 switches, VMRUN), and every other crate in the kernel is `#![forbid(unsafe_code)]` safe Rust
 that can only reach hardware through the frame's sound APIs. The build checks this on every
@@ -33,7 +41,7 @@ builders who want a kernel they can read, verify and extend:
   Rust fast paths serve Win32/NT primitives to Windows programs running on that personality
   (for example under Wine).
 
-## Status: v4.4.0
+## Status: v4.4.1
 
 Phases 1 to 5 of the roadmap are complete (tag `v3.0.0-roadmap-complete`), and Phase 6 brought the
 kernel up on real UEFI hardware with an OS-ready Linux ABI (`v3.1.0`). v3.1.1 boots a complete
@@ -108,8 +116,10 @@ per-process LDT (`modify_ldt`, 32-bit data descriptors only), and 32-bit context
 signal delivery and `rt_sigreturn`; a compat-mode `SYSCALL` or `SYSENTER` arrives as a signal, never
 as a system call. A process that holds capability kind 15 may opt out of user W^X on purpose
 (`prctl(PR_AETHERION_WX)`), for private memory only; Ring-0 W^X is untouched. A process may now
-hold 64 GiB of private memory (was 2 GiB), a kernel frame reserve keeps Ring 3 from starving the
-kernel, and a fault that finds no memory ends in a Linux-style OOM kill (`docs/abi/aetherion-compat.md`).
+hold 64 GiB of private memory (was 2 GiB), a kernel frame reserve helps to keep user memory
+from crowding out the kernel (a mitigation, not a guarantee: `SECURITY.md`), and a process that
+touches new private memory when none can be given is killed, much as by Linux's OOM killer (other
+cases: `docs/abi/aetherion-compat.md`).
 v4.3.1 fixes what the first live boot of Wine 11.0's pure WoW64 mode on v4.3.0 found: a file that is
 open and unlinked (wineserver's sections) now lives until its last descriptor and mapping close
 (`st_nlink` 0), `mmap(MAP_SHARED)` maps it through the descriptor's own file rather than its old
@@ -134,7 +144,12 @@ turns it off per process); Intel VT-d remaps interrupts as AMD-Vi does, each ent
 device's requester ID with compatibility-format requests blocked; and `seraph-audio` drives High
 Definition Audio controllers behind the IOMMU as zero-copy PCM streams on `/dev/aetherion-audio`
 (capability kind 17, capture passed on only by name), with a host-tested USB Audio Class 2.0
-foundation. What exists today:
+foundation. v4.4.1 is a security maintenance release with two corrections and nothing else:
+AetherionFS never hands out an object number twice while a volume is mounted (after a change that
+had failed, a descriptor opened before it could reach a file created later), and touching a page
+whose contents were cut from a mapped file before they had been read in raises `SIGBUS`, where the
+kernel stopped with a panic (a page already read in, also by reading ahead, keeps its old contents).
+What exists today:
 
 | Area | What's there |
 |------|--------------|
@@ -152,12 +167,15 @@ foundation. What exists today:
 
 Every change must pass:
 
-- **926 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
+- **996 host unit tests** (`cargo xtask test`), including OpenSSL 3.5 interoperability vectors for
   ML-KEM and ML-DSA and RFC vectors for ChaCha20, BLAKE2b and Argon2id.
-- **68/68 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
+- **All 72 QEMU boot self-tests** (`cargo xtask selftest`), each booting the real kernel, under
   both Intel VT-d and AMD-Vi where the feature touches DMA. The subsystem self-tests repeat their
-  workload (most of them three times) and require **zero leaks** between runs: frames, page tables, heap blocks,
-  capabilities, threads, rings, IOMMU mappings and budgets must all return to the same counts.
+  workload (most of them three times) and require **zero leaks** from the second run to the third:
+  frames, page tables, heap blocks, capabilities, threads, rings, IOMMU mappings and budgets must be
+  at the same counts after both. Something lost only once, in an earlier run, is not seen this way.
+  An audio case in which QEMU itself threw audio away is reported as *not judged* and counts as
+  failed.
 - `cargo xtask check-unsafe` (the framekernel guardrails), `cargo fmt`, and clippy with no
   warnings across the workspace, every self-test configuration and the host tests.
 
@@ -203,7 +221,7 @@ Next on the roadmap: USB mass storage, and drivers for real GPUs.
 
 ### Prerequisites
 
-Developed on Ubuntu 26.04 under WSL2. Any recent x86-64 Linux should work.
+Developed on Ubuntu 24.04 LTS under WSL2. Any recent x86-64 Linux should work.
 
 - **Rust via [rustup](https://rustup.rs).** The toolchain is pinned in `rust-toolchain.toml`
   (`nightly-2026-12-10`, with `rust-src`, `llvm-tools`, `rustfmt`, `clippy` and the
@@ -229,7 +247,10 @@ Developed on Ubuntu 26.04 under WSL2. Any recent x86-64 Linux should work.
 ```sh
 cargo xtask run                     # build the ISO and boot it in QEMU with a display
 cargo xtask run --headless          # serial console on stdio only
-cargo xtask run --headless --linux  # + an NVMe disk with a fresh Linux userland: boots /sbin/init
+cargo xtask run --headless --linux -- -machine kernel-irqchip=split
+                                    # + an NVMe disk with a fresh Linux userland: boots /sbin/init.
+                                    # Tested with QEMU 10.2.0 and KVM on WSL2: without the option
+                                    # after `--`, QEMU refuses to start there
 cargo xtask test                    # host unit tests
 cargo xtask selftest                # every QEMU boot self-test (--list shows the cases)
 cargo xtask selftest mesh hv        # selected self-tests
@@ -238,7 +259,7 @@ cargo xtask repro                   # two release builds at different paths must
                                     # writes the digests and the PCR 8 value to publish
 ```
 
-A successful boot prints its version and commit (`aetherion   v4.4.0 (<commit>)`) under the banner
+A successful boot prints its version and commit (`aetherion   v4.4.1 (<commit>)`) under the banner
 and ends with `Aetherion Framekernel: Boot complete. Halting BSP.` Other
 `run` options: `--release`, `--no-kvm`, `--memory 4G`, `--smp 4`, `--no-la57`, and
 `-- <qemu args>` to pass arguments straight to QEMU. `cargo xtask help` lists everything.
@@ -267,8 +288,10 @@ The Aetherion kernel is licensed under **GPL-2.0-only** ([`LICENSE`](LICENSE), t
 text) with the **Syscall, User-Space & Firmware Boundary Exception** set out in
 [LICENSING.md](LICENSING.md): programs, games, user-space drivers and device firmware that use Aetherion
 through its system calls, `/dev` nodes, rings or bus intents, and sandboxed Wasm extensions and
-shims that use only its Wasm host-call ABI, are not derived works and can be licensed however
-their authors choose. User-space SDK material under `user/` and the
+shims that use only its Wasm host-call ABI, are not treated as derived works by Aetherion's copyright
+holders and can, as far as their rights go, be licensed however their authors choose. The exception
+grants nothing for the parts of the kernel whose rights belong to others: they are listed under
+[third-party material](LICENSING.md#third-party-material). User-space SDK material under `user/` and the
 `cherub-crypto` / `ophanim-attest` libraries (so quote verifiers and anti-cheat clients can link
 them freely) are **MIT OR Apache-2.0** (`LICENSE-MIT` / `LICENSE-APACHE` in those directories). See
 [LICENSING.md](LICENSING.md) for the exception's full text, the plain-language summary and

@@ -1,4 +1,4 @@
-//! Intel VT-x (VMX) detection and clean-room VMCS / EPT structures.
+//! Intel VT-x (VMX) detection and VMCS / EPT structures.
 //!
 //! Mechanism only, and read-only: CPUID and the `IA32_FEATURE_CONTROL` /
 //! `IA32_VMX_*` capability MSRs (read only when CPUID reports VMX, so they

@@ -17,8 +17,8 @@ time to release a fix before disclosing publicly.
 
 ### Supported versions
 
-Aetherion is pre-1.0 research software. Fixes go to the `master` branch and the latest release tag
-(currently `v4.4.0`). Older tags are not maintained.
+Aetherion is research software. Fixes go to the `master` branch and the latest release tag
+(currently `v4.4.1`). Older tags are not maintained.
 
 ## The trusted computing base
 
@@ -57,8 +57,6 @@ What the kernel is designed to enforce, verified by host tests and QEMU self-tes
   context is entered only if its selectors check and its EIP is below 4 GiB, signal returns force
   RPL 3 and a forged CS ends the process, compat-mode `SYSCALL` (CSTAR) and `SYSENTER` raise
   faults instead of entering the kernel, and UMIP keeps the GDT/IDT addresses hidden.
-- **Memory exhaustion (v4.3.0):** user pages never take the kernel's frame reserve (1/32 of RAM,
-  8..256 MiB); a process whose fault finds no memory is OOM-killed, not the kernel.
 - **Hardware hardening:** NX, SMEP and SMAP when the CPU has them; guard pages under every kernel
   stack; double faults on a separate stack.
 - **Address-space randomization (v4.4.0):** the kernel image loads at a random page-aligned slide
@@ -108,6 +106,10 @@ Please read these before relying on Aetherion for anything that matters:
 - **Not audited.** Neither the kernel nor the in-tree cryptography has had an independent security
   audit. The crypto is tested against OpenSSL 3.5 interoperability vectors, which shows
   correctness, not resistance to side channels.
+- **Stored data can be lost.** Aetherion is research software with known persistence limitations:
+  known defects can lose or damage data on an AetherionFS volume, `/data` included, without an error
+  message, also after `fsync` has reported success. Aetherion must not hold the only copy of
+  important data. The release notes of v4.4.1 describe cases that are known.
 - **Mostly emulation.** Every feature is verified under QEMU; real hardware so far is one AMD
   desktop (Ryzen 7 9800X3D) booting from USB.
 - **Interrupt remapping needs the IOMMU to offer it:** on a VT-d unit without ECAP.IR (or one the
@@ -122,6 +124,13 @@ Please read these before relying on Aetherion for anything that matters:
   (SEV-SNP, TDX) is detected but not used.
 - **Network sessions without a pre-shared key** are encrypted but not authenticated: an active
   man-in-the-middle can intercept them.
+- **Denial of service by a local program is not ruled out.** The kernel keeps a frame reserve (1/32
+  of RAM, 8..256 MiB) that helps to keep user memory from crowding it out, and a process that
+  touches new private memory when none can be given is killed after a short wait (v4.3.0; other
+  cases: `docs/abi/aetherion-compat.md`, section 3). These are mitigations, not guarantees: a
+  program on the machine may still be able to exhaust the kernel's memory and stop or hang the
+  machine. We treat any such way as a security vulnerability; please report it privately, as
+  described above.
 - **Intel VT-x is not used:** guests on Intel hosts run on the emulated vCPU.
 - Micro-architectural side channels (Spectre-class attacks) are not specifically mitigated.
 

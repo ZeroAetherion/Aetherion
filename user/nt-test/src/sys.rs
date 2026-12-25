@@ -309,6 +309,18 @@ impl Mapping {
         Ok(Self { ptr: va as *mut AtomicU64, len, writable })
     }
 
+    /// `mmap(NULL, len, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0)`: only
+    /// ever loaded from, never run.
+    pub fn private_exec(fd: &impl AsRawFd, len: usize) -> Result<Self, Errno> {
+        const PROT_READ_EXEC: u64 = 5;
+        const MAP_PRIVATE: u64 = 2;
+        if len == 0 || len % 4096 != 0 {
+            return Err(EINVAL);
+        }
+        let va = ret(raw(nr::MMAP, [0, len as u64, PROT_READ_EXEC, MAP_PRIVATE, fd.as_raw_fd() as u64, 0]))?;
+        Ok(Self { ptr: va as *mut AtomicU64, len, writable: false })
+    }
+
     /// `mprotect` the whole mapping to `prot` (`PROT_READ` = 1, `PROT_WRITE`
     /// = 2; kept). [`write`](Self::write) follows the new permission.
     pub fn protect(&mut self, prot: u64) -> Result<(), Errno> {

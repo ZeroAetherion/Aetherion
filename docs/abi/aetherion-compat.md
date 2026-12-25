@@ -256,15 +256,23 @@ Without `ENABLE`, every W+X request is `EACCES`, as before.
 * Address space is not memory: `mmap` reserves address space and pages are
   populated when first touched, as on Linux (overcommit). An `mmap` larger
   than the free RAM succeeds.
-* The kernel keeps a **frame reserve** that user memory never takes: 1/32 of
-  the usable RAM, at least 8 MiB and at most 256 MiB.
-* When no page can be given:
-  * a page fault waits for memory and retries, every 10 ms for up to 2 s
-    (memory a dying process releases comes back in that time). Then the
-    process is **killed with `SIGKILL`**, as Linux's OOM killer does. No
+* The kernel keeps a **frame reserve** (1/32 of the usable RAM, at least 8 MiB
+  and at most 256 MiB) that helps to keep user memory from crowding it out. It
+  is a mitigation, not a guarantee: do not rely on it to contain a hostile or
+  runaway program (`SECURITY.md`, "Known limits").
+* When the kernel cannot give a process a page, usually:
+  * a page fault on **new private memory** (anonymous memory, heap, stack, the
+    private copy of a file page) waits for memory and retries, every 10 ms for
+    up to 2 s (memory a dying process releases comes back in that time). Then
+    the process is **killed with `SIGKILL`**, as Linux's OOM killer does. No
     handler runs, and the kill is logged (`/dev/kmsg`: `out of memory`).
+  * a page fault on a page whose contents must first be read from a file
+    (program and library code, for example) does not wait: it raises `SIGBUS`.
   * a system call that would populate a page (`read` into fresh memory, a
-    writable file `mmap`, ...) fails with `ENOMEM`.
+    writable file `mmap`, ...) normally fails with `ENOMEM`, or with `EFAULT`
+    where the page's contents must first be read from a file.
+  * a signal whose frame cannot be written to the handler's stack ends the
+    process with `SIGSEGV`.
 * **Deviation:** the OOM kill takes the process whose fault found no memory,
   not the largest one. There is no `oom_score_adj`.
 * `/proc/meminfo` and `sysinfo` report the machine's usable RAM

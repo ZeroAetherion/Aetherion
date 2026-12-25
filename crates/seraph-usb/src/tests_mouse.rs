@@ -1,3 +1,15 @@
+// The test data `ID_12BIT` and `ID_16BIT` in this file match, for most of their bytes, the mouse
+// descriptors in the Linux file drivers/hid/hid-logitech-dj.c (GPL-2.0-only), whose notice is:
+//
+//   HID driver for Logitech receivers
+//
+//   Copyright (c) 2011 Logitech
+//
+// Changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other files of the kernel crates.
+
 //! Host tests: mouse reports in both protocols. Boot reports are
 //! `[buttons, dx, dy, (wheel)]`; report-protocol mice (gaming, wireless)
 //! are laid out by their report descriptor, often with a leading report ID

@@ -23,7 +23,7 @@
 //! checks its own definition against.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Frames in the guest's playback ring.
 pub const RING_FRAMES: u64 = 8192;
@@ -40,7 +40,8 @@ const SENTINEL: (i16, i16) = (0x5a5a, 0xa5a5u16 as i16);
 /// The QEMU devices of the audio cases: an HDA controller with an
 /// `hda-output` codec at address 0, recorded into `wav`, and an
 /// `hda-duplex` codec at address 1 on the silent backend (its line in
-/// delivers silence in real time).
+/// delivers silence in real time). QEMU traces what [`emulator_drops`]
+/// reads into [`trace_path`].
 pub fn qemu_args(wav: &Path) -> Vec<OsString> {
     let rec = format!(
         "wav,id=rec,path={},out.frequency=48000,out.channels=2,out.format=s16,out.fixed-settings=on",
@@ -57,10 +58,39 @@ pub fn qemu_args(wav: &Path) -> Vec<OsString> {
         "hda-output,bus=hda0.0,cad=0,audiodev=rec",
         "-device",
         "hda-duplex,bus=hda0.0,cad=1,audiodev=quiet",
+        "-trace",
+        "enable=hda_audio_running",
+        "-trace",
+        "enable=hda_audio_overrun",
+        "-D",
     ]
     .iter()
     .map(OsString::from)
+    .chain([trace_path(wav).into_os_string()])
     .collect()
+}
+
+/// Where QEMU writes its trace of the recording `wav`.
+pub fn trace_path(wav: &Path) -> PathBuf {
+    wav.with_extension("trace")
+}
+
+/// How often QEMU threw away audio the guest had already played, by its own
+/// trace. Its codec takes the guest's frames by the clock into a buffer of
+/// 2048 frames; when its audio timer runs about 25 ms late, the buffer is
+/// full and QEMU drops all of it (`hda_audio_output_cb`). The guest cannot
+/// see that, and the recording can then neither convict nor clear it.
+///
+/// `Err` if the trace shows fewer playbacks than the self-test's two per
+/// run: a trace that is not there must not read as "nothing dropped". (One
+/// that is only cut short is no way round either: with no drop traced the
+/// recording itself is judged, and audio missing from it is a failure.)
+pub fn emulator_drops(trace: &str) -> Result<usize, String> {
+    let started = trace.lines().filter(|l| l.contains("hda_audio_running st dac, ") && l.ends_with(", run 1")).count();
+    if (started as u64) < 2 * RUNS {
+        return Err(format!("QEMU's trace shows {started} playback(s) started, at least {} were", 2 * RUNS));
+    }
+    Ok(trace.lines().filter(|l| l.contains("hda_audio_overrun st dac")).count())
 }
 
 /// The triangle's value at frame `n`: 0, 256, .., 4096, .., -4096, .., -256.
@@ -437,5 +467,21 @@ mod tests {
         assert!(a[1].starts_with("wav,id=rec,path=/tmp/x.wav,out.frequency=48000"));
         assert!(a.contains(&"hda-output,bus=hda0.0,cad=0,audiodev=rec".to_owned()));
         assert!(a.contains(&"hda-duplex,bus=hda0.0,cad=1,audiodev=quiet".to_owned()));
+        assert!(a.contains(&"enable=hda_audio_overrun".to_owned()));
+        assert_eq!(a[a.len() - 2..], ["-D", "/tmp/x.trace"]);
+    }
+
+    #[test]
+    fn dropped_audio_is_read_from_the_trace() {
+        let run = "hda_audio_running st dac, nr 1, run 1\nhda_audio_running st dac, nr 1, run 0\n";
+        assert_eq!(emulator_drops(&run.repeat(6)), Ok(0));
+        let dropped = format!("{}hda_audio_overrun st dac\n{run}hda_audio_overrun st dac\n", run.repeat(5));
+        assert_eq!(emulator_drops(&dropped), Ok(2));
+        // No trace, or one that lacks playbacks, is no evidence.
+        for blind in
+            [String::new(), "hda_audio_overrun st dac\n".into(), run.repeat(5), run.replace("dac", "adc").repeat(9)]
+        {
+            assert!(emulator_drops(&blind).is_err(), "{blind}");
+        }
     }
 }

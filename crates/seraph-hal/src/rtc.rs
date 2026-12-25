@@ -1,3 +1,9 @@
+// `days_from_civil` and `civil_from_days` in this file follow the formulas that Howard Hinnant
+// published and donated to the public domain (https://howardhinnant.github.io/date_algorithms.html).
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other kernel files.
+
 //! Wall-clock policy over the frame's CMOS RTC snapshot.
 //!
 //! [`decode`] turns a raw [`RtcRaw`] (BCD or binary, 12- or 24-hour, with or

@@ -96,6 +96,13 @@
 //!   `MSG_CTRUNC` into a full table; every `/proc/self/fd/N` resolving for
 //!   `readlink` and `stat` (`nofile.rs`, safe; [`sys::prlimit_nofile`],
 //!   [`sys::dup_to`]).
+//! * `nt-test vanish VARIANT`: a file undone by a failed change of the volume
+//!   (no room, a damaged block) never becomes the next file created, neither
+//!   through an old descriptor nor through an old page cache, also out of a
+//!   directory scope (`vanish.rs`, safe).
+//! * `nt-test cutmap`: a file cut under an `r-x` mapping of it: its bytes and
+//!   zeros in its last page, `SIGBUS` past it (`cutmap.rs`, safe;
+//!   [`sys::Mapping::private_exec`]).
 //! * `nt-test statfs` (PUI-47): `statfs` / `fstatfs` with the volume's
 //!   real block and free counts, `/proc`'s magic (`statfs.rs`, safe).
 //! * `nt-test procself` (PUI-49): `/proc/self`, `exe` and `cwd` are links
@@ -150,6 +157,7 @@ mod audio;
 #[cfg(feature = "big")]
 mod big;
 mod bigmem;
+mod cutmap;
 mod inet;
 mod kmsg;
 mod landlock;
@@ -163,6 +171,7 @@ mod shfutex;
 mod signals;
 mod statfs;
 mod unlinked;
+mod vanish;
 mod wait;
 mod wow64;
 mod wx;
@@ -199,6 +208,8 @@ fn main() -> ExitCode {
         Some("shfutex") => shfutex::run(),
         Some("unlinked") => unlinked::run(),
         Some("privmap") => privmap::run(),
+        Some("vanish") => vanish::run(args.get(2).map(String::as_str)),
+        Some("cutmap") => cutmap::run(),
         Some("nofile") => nofile::run(),
         Some("nofile-child") => nofile::child(),
         Some("statfs") => statfs::run(),
@@ -223,7 +234,7 @@ fn main() -> ExitCode {
         Some("big-stage2") => big::stage2(),
         _ => {
             println!(
-                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | audio [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | nofile | statfs | procself | aslr | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
+                "usage: nt-test ntsync THREADS ITERS | sud ROUNDS | lanes [ro|denied] | adapt DIR | shared | grab | net [ro] | provider | scope | faults | abi | inet | kmsg [ro] | audio [ro] | links | locks | signals | landlock | mremap | shfutex | unlinked | privmap | vanish VARIANT | cutmap | nofile | statfs | procself | aslr | wow64 | wx | bigmem [oom] | big (the `big` build: /bin/ntbig)"
             );
             Err(())
         }

@@ -1,3 +1,16 @@
+// The transfer, command and response model of this test-only simulator (`xfer`, `corb_run`,
+// `respond`) is derived from the QEMU file hw/audio/intel-hda.c (GPL version 2, or at your option
+// version 3; used here under version 2), whose notice is:
+//
+//   Copyright (C) 2010 Red Hat, Inc.
+//
+//   written by Gerd Hoffmann <kraxel@redhat.com>
+//
+// Rewritten in Rust and changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other files of the kernel crates.
+
 //! A simulated HDA controller with codecs behind an IOMMU model.
 //!
 //! The controller follows the specification and, where the knobs say so,

@@ -1,3 +1,11 @@
+// The segment filling in this file follows the reference implementation of Argon2 (src/ref.c and
+// src/core.c in https://github.com/P-H-C/phc-winner-argon2), Copyright 2015 Daniel Dinu, Dmitry
+// Khovratovich, Jean-Philippe Aumasson, and Samuel Neves, offered under CC0-1.0 or Apache-2.0;
+// used here under CC0-1.0.
+// Rewritten in Rust and changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is MIT OR Apache-2.0, like the rest of this crate.
+
 //! Argon2id (RFC 9106), version 0x13: the memory-hard password hash that
 //! turns an AetherionFS `/data` passphrase into the key that unwraps the
 //! volume key. Integer-only, single-threaded (lanes are computed one after

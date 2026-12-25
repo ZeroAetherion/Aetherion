@@ -3995,3 +3995,12 @@ mod procself;
 mod nofile;
 #[path = "tests_privmap.rs"]
 mod privmap;
+
+#[path = "tests_cut.rs"]
+mod cut;
+#[path = "tests_limits.rs"]
+mod limits;
+#[path = "tests_vanish.rs"]
+mod vanish;
+#[path = "tests_volume.rs"]
+mod volume;

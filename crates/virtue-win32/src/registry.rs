@@ -2,7 +2,7 @@
 //!
 //! [`Win32Registry`] maps `(dll, symbol)` to what implements it:
 //!
-//! * a **native** fast path ([`Func`]): clean-room safe Rust in this crate,
+//! * a **native** fast path ([`Func`]): independently written safe Rust in this crate,
 //!   over Aetherion's own services;
 //! * a **promoted shim** (a shim that passed Virtue soft-start verification:
 //!   virtue-adapt), by shim id.

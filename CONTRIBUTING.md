@@ -104,3 +104,25 @@ Contributions are accepted under the license of the files they touch:
   (`user/`): **MIT OR Apache-2.0**.
 
 See [LICENSING.md](LICENSING.md) for what that means.
+
+## Code and data from other projects
+
+The DCO covers work by others only if its license lets you submit it. Write your own implementation
+from the specification or the datasheet wherever you can, and prefer components under permissive
+licenses. The boundary exception cannot cover GPL code by others, so the kernel takes in such code only
+after a maintainer has reviewed its origin and license and that review is recorded. Before you copy,
+translate or closely follow code, tables or data from elsewhere:
+
+- **Ask first** if it is GPL code: open an issue that names the project, version, file and license, and
+  says why an implementation of our own is not practical.
+- **Check the license.** Terms that fit the kernel crates are `GPL-2.0-only`, `GPL-2.0-or-later`, MIT,
+  BSD (2- and 3-clause) and similar ones. They cannot take code that is only under Apache-2.0,
+  GPLv3, a CC BY-SA license (Stack Overflow answers are) or no stated license. The `MIT OR
+  Apache-2.0` crates and `user/` can never take GPL code, Linux's included.
+- **Keep the notices.** Put the original's copyright lines, its license, where it comes from (project,
+  version, file) and a line that says what you changed and when at the top of the file.
+- **Record it** in [LICENSING.md](LICENSING.md#third-party-material) in the same change, and name it
+  in the pull request.
+
+Facts such as register addresses and constants from a datasheet or a specification are welcome; name
+the document. If you are unsure whether something counts, ask first.

@@ -567,12 +567,15 @@ impl<D: BlockDevice> AetherionFs<D> {
         self.sb.generation + 1
     }
 
-    /// Discard every uncommitted change.
+    /// Discard every uncommitted change. The object numbers handed out since
+    /// the last commit stay used: descriptors, capabilities and page caches
+    /// may still name an object that goes here, and none of them may come to
+    /// name the next one created. (Capabilities and caches do not outlive
+    /// the mount, so a number may come again after the next one.)
     pub fn abort(&mut self) {
         self.arena.clear();
         self.fs_root = Child::from_ptr(self.sb.fs_root);
         self.snap_root = Child::from_ptr(self.sb.snap_root);
-        self.next_object = self.sb.next_object;
         self.next_snapshot = self.sb.next_snapshot;
         self.stale_digests.clear();
         self.dirty = false;

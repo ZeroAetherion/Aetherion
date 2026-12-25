@@ -1565,3 +1565,6 @@ fn rollbacks_and_subtree_restores_reconcile_orphans() {
     assert_eq!(fs.orphans().iter().copied().collect::<Vec<_>>(), [late]);
     assert!(fs.release(late).unwrap());
 }
+
+#[path = "tests_numbers.rs"]
+mod numbers;

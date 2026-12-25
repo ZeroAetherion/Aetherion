@@ -1,3 +1,10 @@
+// Adapted from the reference implementation of BLAKE3 (reference_impl/reference_impl.rs in
+// https://github.com/BLAKE3-team/BLAKE3, by the BLAKE3 authors), offered under CC0-1.0,
+// Apache-2.0, or Apache-2.0 with the LLVM exception; used here under CC0-1.0.
+// Changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is MIT OR Apache-2.0, like the rest of this crate.
+
 //! BLAKE3 (hash, keyed hash, key derivation), pure safe Rust.
 //!
 //! A portable implementation of the BLAKE3 specification (the structure of

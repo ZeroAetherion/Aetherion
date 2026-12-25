@@ -85,7 +85,7 @@ GPU bypass lanes) live in `ophanim-agent`, `seraph-frame` and `virtue-linux`.
 |-------|------|
 | `power-ext` | Wasm extensions in Ring 0: verifier, fuel-metered interpreter (no JIT), host imports re-authorized per call, filter/observe hooks |
 | `ophanim-snap` | Process checkpoints: context images, private pages, handles, an AetherionFS scope; keyed BLAKE3 seal and verify |
-| `virtue-win32` | Clean-room Win32/NT hot paths: handles as capabilities, NT sync, QPC, W^X virtual memory, files, DXGI over GPU lanes, structured missing symbols |
+| `virtue-win32` | Independently written Win32/NT hot paths: handles as capabilities, NT sync, QPC, W^X virtual memory, files, DXGI over GPU lanes, structured missing symbols |
 | `virtue-adapt` | "Soft-start": checkpoint, trial a Wasm shim for a missing symbol in a sandbox, promote or roll back; anonymous signed bundles |
 | `seraph-hv` | Type-1 hypervisor: guest memory (never rwx), an x86 subset interpreter used as both emulated vCPU and exit decoder, VM lifecycle, VFIO-style passthrough |
 | `power-net-mesh` | IOMMU-confined VirtIO-Net driver, UDP framing, telemetry blackhole policy, ML-KEM stream sessions, zero-copy lanes |

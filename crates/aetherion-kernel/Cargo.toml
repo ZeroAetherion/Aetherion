@@ -57,6 +57,8 @@ selftest-desktop = ["selftest"]         # OS-ready ABI: dynamic PIE + interprete
 selftest-reboot = ["selftest"]          # reboot(2) from Ring 3: refused without the power capability, then a real restart (volume committed, ACPI reset register / 0xCF9)
 selftest-ramroot = ["selftest"]         # RAM root from a Limine boot module, no NVMe: /sbin/init + /tmp writes 3 runs with zero leaks, module bytes unchanged (BLAKE3) after a commit; booted twice: nothing survives
 selftest-compat = ["selftest"]          # WoW64 compatibility from Ring 3 (PUI-41..43): 32-bit code on 0x23/0x2b, int $0x80 TLS + LDT, 32-bit signals, CSTAR/SYSENTER refused, zero leaks
+selftest-cutmap = ["selftest"]          # a file cut under a mapping of it: SIGBUS past its end, never a kernel panic, three runs, zero leaks
+selftest-vanish = ["selftest"]          # a file undone by a failed change of the volume never becomes the next file created (no room, a damaged block, a page cache), three runs each, zero leaks
 selftest-linux = ["selftest"]           # Linux personality: a static musl ELF from AetherionFS (execve, pipes, /proc, mmap, futex, threads), run twice, zero leaks
 
 [dependencies]

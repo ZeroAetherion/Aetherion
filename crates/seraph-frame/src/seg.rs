@@ -1,3 +1,18 @@
+// The checks and the encoding of `struct user_desc` in this file follow `tls_desc_okay` and
+// `fill_user_desc` (arch/x86/kernel/tls.c), `fill_ldt`, `LDT_empty` and `LDT_zero`
+// (arch/x86/include/asm/desc.h) and `write_ldt` (arch/x86/kernel/ldt.c) of Linux, GPL-2.0-only.
+// How much of them is more than the interface itself is not settled; the notice is given in
+// any case. The first two files carry no copyright line; that of ldt.c is:
+//
+//   Copyright (C) 1992 Krishna Balasubramanian and Linus Torvalds
+//   Copyright (C) 1999 Ingo Molnar <mingo@redhat.com>
+//   Copyright (C) 2002 Andi Kleen
+//
+// Rewritten in Rust and changed by the Aetherion project, December 2026.
+// See "Third-party material" in LICENSING.md.
+// Aetherion's own work in this file is GPL-2.0-only with the exception set out in LICENSING.md, as in
+// the other kernel files.
+
 //! User segments: Linux's `struct user_desc` (`set_thread_area`,
 //! `modify_ldt`), the descriptors built from it, and the checks that make
 //! every segment load the frame performs in Ring 0 (and every `IRETQ` to

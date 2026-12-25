@@ -224,7 +224,9 @@ impl FillReq {
 
     /// The pages' bytes, `chunk(c)` giving the file's [`CHUNK`] `c`
     /// (checked against its digest by the caller; shorter at the end of
-    /// the file, whose missing bytes read as zeros).
+    /// the file: a page the file ends in has zeros after it). The pages
+    /// before the first of which the file, cut since it was mapped, has no
+    /// byte any more; `EIO` if that is the first of all.
     pub fn compose(&self, mut chunk: impl FnMut(u64) -> Result<Vec<u8>, Errno>) -> Result<Vec<u8>, Errno> {
         let mut bufs = FillBufs::default();
         self.compose_into(&mut bufs, |c, buf| {
@@ -260,9 +262,14 @@ impl FillReq {
                         read(c, chunk)?;
                         cached = Some(c);
                     }
-                    let have = (chunk.len() as u64).saturating_sub(within).min(n);
+                    let have = chunk.get(within as usize..).unwrap_or_default();
+                    if have.is_empty() && done == 0 {
+                        out.truncate(i * PAGE as usize);
+                        return if i == 0 { Err(EIO) } else { Ok(()) };
+                    }
+                    let have = &have[..have.len().min(n as usize)];
                     let to = usize::from(dst) + done as usize;
-                    page[to..to + have as usize].copy_from_slice(&chunk[within as usize..][..have as usize]);
+                    page[to..to + have.len()].copy_from_slice(have);
                     done += n;
                 }
             }
@@ -904,7 +911,8 @@ impl<S: UserSpace> Mm<S> {
     }
 
     /// Put the bytes of a fill in (`Err`: it failed; its pages fault with
-    /// `SIGBUS` from now on). A page that was populated, unmapped or mapped
+    /// `SIGBUS` from now on). Fewer pages than asked for: the rest is asked
+    /// for again when it is needed. A page that was populated, unmapped or mapped
     /// to other bytes in the meantime is left alone.
     pub fn install(&mut self, req: &FillReq, data: Result<&[u8], Errno>) {
         for (i, (va, parts)) in req.pages.iter().enumerate() {
@@ -919,7 +927,7 @@ impl<S: UserSpace> Mm<S> {
             }
             let r = match data {
                 Ok(d) => {
-                    let page = &d[i * PAGE as usize..][..PAGE as usize];
+                    let Some(page) = d.as_chunks::<{ PAGE as usize }>().0.get(i) else { return };
                     if v.prot == Prot::NONE || v.prot.contains(Prot::WRITE) {
                         // Materialised for a detach, or made writable.
                         self.populate(va, v.prot, page)

@@ -1,6 +1,6 @@
 //! Aetherion native Win32 / NT hot paths.
 //!
-//! A clean-room, safe-Rust dispatcher for the Windows primitives games and
+//! An independently written safe-Rust dispatcher for the Windows primitives games and
 //! applications call at high frequency, served straight over Aetherion's own
 //! services instead of through a Linux-ABI translation layer:
 //!

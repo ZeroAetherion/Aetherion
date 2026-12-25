@@ -65,6 +65,72 @@ fn usage() -> Usage {
     }
 }
 
+/// What [`usage`] does not say about the frames and the heap, wherever the
+/// heap's blocks lie: by its live page tables, the frame's own bitmap and
+/// counters, and the heap's books.
+#[cfg_attr(not(feature = "selftest-vanish"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    /// Claimed 16-byte granules on the heap's mapped pages.
+    granules: u64,
+    /// Claimed granules the frame counts beyond those (none).
+    unmapped_granules: i64,
+    /// Mapped pages without a claimed granule (none after [`usage`]'s trim).
+    idle_pages: u64,
+    /// Pages the heap's books hold in use beyond those with a claimed
+    /// granule: heap space lost for good (none).
+    stranded_pages: i64,
+    /// Pages the heap's books hold as backed beyond the mapped ones (none).
+    unbacked_pages: i64,
+    /// Kernel frames beyond the heap's mapped pages: thread stacks.
+    other_kernel_frames: i64,
+    /// Frames nobody can ever claim.
+    reserved_frames: u64,
+}
+
+#[cfg_attr(not(feature = "selftest-vanish"), allow(dead_code))]
+impl Held {
+    /// Whether everything that must be none is none.
+    fn whole(&self) -> bool {
+        (self.unmapped_granules, self.idle_pages, self.stranded_pages, self.unbacked_pages) == (0, 0, 0, 0)
+    }
+}
+
+/// [`Held`], and how many last-level page tables the heap's mapped pages
+/// need: one for each 2 MiB stretch that has one.
+#[cfg_attr(not(feature = "selftest-vanish"), allow(dead_code))]
+fn held() -> (Held, u64) {
+    let heap = cherub_mm::heap().expect("heap");
+    let (arena, st, c) = (heap.arena(), heap.stats(), mem::census());
+    // One second-level table covers the whole heap: only the number of
+    // last-level ones depends on where its pages lie.
+    assert!(arena.base().is_multiple_of(1 << 30) && arena.pages() <= 512 * 512, "selftest: a heap beyond 1 GiB");
+    let (mut granules, mut mapped, mut busy, mut tables) = (0, 0, 0, 0);
+    for first in (0..arena.pages()).step_by(512) {
+        let before = mapped;
+        for p in first..(first + 512).min(arena.pages()) {
+            if seraph_frame::paging::translate(arena.base() + p * 4096).is_none() {
+                continue;
+            }
+            let claimed = arena.page_bits(p).map_or(0, |bits| bits.iter().map(|w| u64::from(w.count_ones())).sum());
+            granules += claimed;
+            mapped += 1;
+            busy += u64::from(claimed != 0);
+        }
+        tables += u64::from(mapped != before);
+    }
+    let held = Held {
+        granules,
+        unmapped_granules: (st.claimed_bytes / 16) as i64 - granules as i64,
+        idle_pages: mapped - busy,
+        stranded_pages: st.used_pages as i64 - busy as i64,
+        unbacked_pages: st.provided_pages as i64 - mapped as i64,
+        other_kernel_frames: c.kernel as i64 - mapped as i64,
+        reserved_frames: c.reserved,
+    };
+    (held, tables)
+}
+
 /// A minimal ELF64 executable whose only segment is writable and
 /// executable.
 fn wx_elf() -> Vec<u8> {
@@ -868,6 +934,143 @@ pub fn compat() {
     private_mappings();
     descriptor_limits();
     kprintln!("selftest: compat OK");
+}
+
+/// The `cutmap` self-test: a program cuts a file it has mapped and touches
+/// the page (`nt-test cutmap`), three times.
+#[cfg_attr(not(feature = "selftest-cutmap"), allow(dead_code))]
+pub fn cutmap() {
+    assert!(linux::agent().is_some(), "selftest: no Linux personality (is an AetherionFS volume attached?)");
+    three_runs("cutmap", &["nt-test", "cutmap"], Rights::READ | Rights::WRITE);
+    kprintln!("selftest: cutmap OK");
+}
+
+/// How `nt-test vanish ARG` ended, once its threads are gone too (and with
+/// them everything their end left to be written).
+#[cfg_attr(not(feature = "selftest-vanish"), allow(dead_code))]
+fn vanish_step(arg: &str) -> Option<ExitStatus> {
+    let pid = linux::spawn("/bin/nt-test", &["nt-test", "vanish", arg], ENV, Rights::READ | Rights::WRITE)
+        .expect("selftest: spawn nt-test vanish");
+    let status = linux::wait(pid);
+    crate::selftest::wait_threads_gone();
+    status
+}
+
+/// Flip one byte of the first block of `path` on the disk: the block, its
+/// bytes before, and the whole file before.
+#[cfg_attr(not(feature = "selftest-vanish"), allow(dead_code))]
+fn damage(path: &str) -> (u64, Vec<u8>, Vec<u8>) {
+    use cherub_fs::BlockDevice;
+    with_fs(|fs| {
+        let whole = fs.read_file(path).expect("selftest: read the prepared file");
+        let obj = fs.lookup(path).expect("selftest: the prepared file");
+        let (block, _) = fs.locate(obj, 0).expect("selftest: locate").expect("selftest: an extent");
+        let mut b = vec![0u8; cherub_fs::BLOCK_SIZE];
+        fs.device_mut().read_blocks(block, &mut b).expect("selftest: raw read");
+        let saved = b.clone();
+        b[11] ^= 0x80;
+        fs.device_mut().write_blocks(block, &b).expect("selftest: raw write");
+        fs.device_mut().flush().expect("selftest: flush");
+        fs.drop_caches();
+        assert_eq!(fs.read_file(path), Err(cherub_fs::FsError::Corrupt { block }), "selftest: a damaged block read");
+        (block, saved, whole)
+    })
+}
+
+/// Put the byte back; the whole file has to read as before.
+#[cfg_attr(not(feature = "selftest-vanish"), allow(dead_code))]
+fn repair(path: &str, (block, saved, whole): (u64, Vec<u8>, Vec<u8>)) {
+    use cherub_fs::BlockDevice;
+    with_fs(|fs| {
+        fs.device_mut().write_blocks(block, &saved).expect("selftest: raw write back");
+        fs.device_mut().flush().expect("selftest: flush");
+        fs.drop_caches();
+        assert!(fs.read_file(path) == Ok(whole), "selftest: the prepared file did not read back once repaired");
+    });
+}
+
+/// The `vanish` self-test: a file whose creation a failed change of the
+/// volume undid stays gone. Whoever still has it open or mapped reaches no
+/// file made afterwards, inside or outside its directory scope (`nt-test
+/// vanish`: three processes, five variants, three runs each). Every variant
+/// runs even when an earlier one showed that a file was taken over; the
+/// verdict comes last.
+#[cfg_attr(not(feature = "selftest-vanish"), allow(dead_code))]
+pub fn vanish() {
+    const PREPARED: &str = "/tmp/vanish/box/prepared";
+    const OK: Option<ExitStatus> = Some(ExitStatus::Code(0));
+    /// What `nt-test vanish` answers when A reached B's file.
+    const TAKEN_OVER: Option<ExitStatus> = Some(ExitStatus::Code(3));
+    assert!(linux::agent().is_some(), "selftest: no Linux personality (is an AetherionFS volume attached?)");
+    let (mut taken, mut leaked) = (0u32, 0u32);
+    for variant in ["control", "dirs", "landlock", "damaged", "cache"] {
+        // A count after every run, each from a settled volume and heap, and
+        // all three must be equal to the last unit. How many 2 MiB stretches
+        // the heap's pages lie in differs now and then with nothing lost
+        // (seen: the same blocks in one stretch, then in two), and each
+        // needs one last-level page table. So those tables are counted by
+        // walking the heap's mapping and taken off the page tables; what is
+        // left must be equal. A lost table is still a page table and backs
+        // no stretch: it stays in the difference.
+        let mut counts = [const { None }; 3];
+        let mut heap_tables = [0; 3];
+        let settled = || {
+            usage();
+            let mut u = usage();
+            let (h, tables) = held();
+            u.page_tables -= tables;
+            ((u, h), tables)
+        };
+        for run in 1..=3u32 {
+            assert_eq!(vanish_step("clean"), OK, "selftest: vanish {variant} run {run}: not emptied before");
+            let damaged = (variant == "damaged").then(|| {
+                assert_eq!(vanish_step("prepare"), OK, "selftest: vanish {variant} run {run}: not prepared");
+                damage(PREPARED)
+            });
+            let status = vanish_step(variant);
+            if let Some(d) = damaged {
+                repair(PREPARED, d);
+            }
+            assert!(
+                status == OK || status == TAKEN_OVER,
+                "selftest: vanish {variant} run {run}: {status:?}: neither right nor taken over"
+            );
+            if variant == "cache" {
+                // B's file once A's end is written back: the same verdict.
+                assert_eq!(vanish_step("after"), status, "selftest: vanish cache run {run}: neither, A's end differs");
+            }
+            taken += u32::from(status == TAKEN_OVER);
+            assert_eq!(vanish_step("clean"), OK, "selftest: vanish {variant} run {run}: not emptied after");
+            let snap = linux::snapshot().expect("personality");
+            assert_eq!(
+                (snap.processes, snap.threads, snap.residue, snap.epolls),
+                (0, 0, (0, 0, 0), 0),
+                "selftest: vanish residue"
+            );
+            assert_eq!((snap.shm, snap.sockets, snap.backings), ((0, 0), (0, 0), 0), "selftest: vanish left memory");
+            assert_eq!(crate::storage::orphans(), 0, "selftest: vanish left unlinked files on the volume");
+            kprintln!(
+                "selftest: vanish {variant} run {run}: {}",
+                if status == OK { "every file stayed its owner's" } else { "TAKEN OVER" }
+            );
+            let (count, tables) = settled();
+            counts[run as usize - 1] = Some(count);
+            heap_tables[run as usize - 1] = tables;
+        }
+        let [first, second, third] = &counts;
+        if first == second && second == third && third.as_ref().is_some_and(|(_, h)| h.whole()) {
+            kprintln!("selftest: vanish {variant} third run left every count as the second: zero leaks");
+        } else {
+            leaked += 1;
+            kprintln!("selftest: vanish {variant} LEAKED: {counts:?}, heap page tables {heap_tables:?} left out");
+        }
+    }
+    assert_eq!(
+        (taken, leaked),
+        (0, 0),
+        "selftest: vanish: a vanished file became another program's file in {taken} of 12 runs; {leaked} variants leaked"
+    );
+    kprintln!("selftest: vanish OK");
 }
 
 /// BLAKE3 of the root image module's bytes, read where Limine left them.
